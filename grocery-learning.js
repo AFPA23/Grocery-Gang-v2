@@ -1,6 +1,6 @@
 /* ===========================================================
    GROCERY GANG 2.0
-   Self-learning grocery shopping companion
+   v1-Compatible Schema + Offline-First Sync + Self-Learning
    =========================================================== */
 
 (() => {
@@ -9,9 +9,10 @@
     const CONFIG = window.GROCERY_CONFIG;
 
     const SETTINGS = {
-        maxAccuracy: 25,
-        maxPositionAge: 12000,
-        nearbyMeters: 15,
+        // Tuned for real indoor grocery store GPS conditions
+        maxAccuracy: 65,
+        maxPositionAge: 45000,
+        nearbyMeters: 18,
         maxSessionHours: 3,
 
         locationHalfLifeDays: 90,
@@ -20,636 +21,409 @@
 
         relationshipSeconds: 90,
         relationshipSteps: 4,
-        outlierMeters: 15,
+        outlierMeters: 18,
 
-        calibrationTargetSamples: 8,
-        calibrationMinimumSamples: 3,
-        calibrationMinDuration: 8000,
-        calibrationMaxDuration: 25000,
-        calibrationMaxAccuracy: 25,
+        calibrationTargetSamples: 5,
+        calibrationMinimumSamples: 1,
+        calibrationMinDuration: 5000,
+        calibrationMaxDuration: 15000,
+        calibrationMaxAccuracy: 50,
         calibrationHistoryLimit: 10,
 
-        boundaryGraceMeters: 5,
-        boundaryRejectMeters: 15
+        boundaryGraceMeters: 6,
+        boundaryRejectMeters: 18
     };
 
     const DAY = 86400000;
     const RAD = Math.PI / 180;
-
+    const PREFIX = 'groceryGangV2:';
     const $ = id => document.getElementById(id);
 
-    const PREFIX = 'groceryGangV2:';
-
-    const LEARNING_CLOUD = Boolean(
-        CONFIG.firebaseLearningSync &&
-        CONFIG.requireAuthentication
-    );
+    const LEARNING_CLOUD = Boolean(CONFIG.firebaseLearningSync);
 
     /* =======================================================
-       GENERAL HELPERS
+       HELPERS
        ======================================================= */
 
     function uid() {
-        if (window.crypto?.randomUUID) {
-            return crypto.randomUUID();
-        }
-
-        return Date.now().toString(36) +
-            Math.random().toString(36).slice(2);
+        if (window.crypto?.randomUUID) return crypto.randomUUID();
+        return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
     }
 
     function read(key, fallback) {
         try {
             const raw = localStorage.getItem(key);
-
-            return raw === null
-                ? fallback
-                : JSON.parse(raw);
-
-        } catch (error) {
-            console.warn('Storage read failed:', error);
+            return raw === null ? fallback : JSON.parse(raw);
+        } catch (err) {
+            console.warn('Storage read failed:', err);
             return fallback;
         }
     }
 
-    let storageWarning = false;
-
+    let storageWarned = false;
     function save(key, value) {
         try {
             localStorage.setItem(key, JSON.stringify(value));
             return true;
-
-        } catch (error) {
-            console.error('Storage write failed:', error);
-
-            if (!storageWarning) {
-                storageWarning = true;
-
-                alert(
-                    'Grocery Gang could not save local data. ' +
-                    'Please check available storage.'
-                );
+        } catch (err) {
+            console.error('Storage write failed:', err);
+            if (!storageWarned) {
+                storageWarned = true;
+                toast('Local storage is full; some data may not save locally.');
             }
-
             return false;
         }
     }
 
     function el(tag, className = '', text) {
         const node = document.createElement(tag);
-
         if (className) node.className = className;
-
-        if (text !== undefined) {
-            node.textContent = text;
-        }
-
+        if (text !== undefined) node.textContent = text;
         return node;
     }
 
     function btn(text, handler, className = 'btn secondary') {
         const node = el('button', className, text);
-
         node.type = 'button';
         node.onclick = handler;
-
         return node;
     }
 
     function stat(value, label) {
         const node = el('div', 'stat');
-
-        node.append(
-            el('strong', '', value),
-            el('span', '', label)
-        );
-
+        node.append(el('strong', '', String(value)), el('span', '', label));
         return node;
     }
 
     let toastTimer;
-
     function toast(message) {
         const node = $('toast');
-
         clearTimeout(toastTimer);
-
         node.textContent = message;
         node.classList.add('show');
-
-        toastTimer = setTimeout(() => {
-            node.classList.remove('show');
-        }, 3000);
+        toastTimer = setTimeout(() => node.classList.remove('show'), 2800);
     }
 
-    function report(message = '', error = false) {
-        $('connection-status').textContent = message;
-
-        $('connection-status').classList.toggle(
-            'error',
-            error
-        );
+    function report(message = '', error = false, showRetry = false) {
+        const bar = $('connection-bar');
+        const status = $('connection-status');
+        const retry = $('retry-sync-btn');
+        status.textContent = message;
+        status.classList.toggle('error', error);
+        retry.classList.toggle('hidden', !showRetry);
+        bar.classList.toggle('hidden', !message);
     }
 
     function notify(message) {
         const url = CONFIG.ntfyUrl;
-
         if (!url || url.includes('your-topic-name')) return;
-
-        fetch(url, {
-            method: 'POST',
-            body: message
-        }).catch(error => {
-            console.warn('Notification failed:', error);
-        });
+        fetch(url, { method: 'POST', body: message }).catch(() => {});
     }
 
     function median(values) {
         if (!values.length) return 0;
-
         const sorted = [...values].sort((a, b) => a - b);
-
-        const middle = Math.floor(sorted.length / 2);
-
-        return sorted.length % 2
-            ? sorted[middle]
-            : (sorted[middle - 1] + sorted[middle]) / 2;
+        const mid = Math.floor(sorted.length / 2);
+        return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
     }
 
-    function clamp(number, min, max) {
-        return Math.max(min, Math.min(max, number));
+    function clamp(n, min, max) {
+        return Math.max(min, Math.min(max, n));
     }
 
     function cleanName(name) {
-        return String(name || '')
-            .replace(/\s*\([^)]*\)/g, '')
-            .trim()
-            .toLowerCase();
+        return String(name || '').replace(/\s*\([^)]*\)/g, '').trim().toLowerCase();
     }
 
     function normalize(name) {
-        return String(name || '')
+        const base = String(name || '')
             .toLowerCase()
-            .replace(/\s*\(\s*\d+\s*\)/g, '')
+            .replace(/\s*\([^)]*\)/g, '')
             .replace(/\s+/g, ' ')
             .trim()
             .replace(/\bblueberry\b/g, 'blueberries')
             .replace(/\bstrawberry\b/g, 'strawberries')
             .replace(/\braspberry\b/g, 'raspberries')
             .replace(/\bblackberry\b/g, 'blackberries')
+            .replace(/\btomato\b/g, 'tomatoes')
+            .replace(/\bpotato\b/g, 'potatoes')
             .replace(/\bbanana\b/g, 'bananas')
             .replace(/\bavocado\b/g, 'avocados');
+
+        return base.split(' ').map(word => {
+            if (word.length > 4 && word.endsWith('s') && !/(ss|us|is|ies|oes)$/.test(word)) {
+                return word.slice(0, -1);
+            }
+            return word;
+        }).join(' ');
     }
 
-    function dateLabel(timestamp) {
-        return new Date(timestamp).toLocaleDateString(
-            undefined,
-            {
-                month: 'short',
-                day: 'numeric',
-                year: 'numeric'
-            }
-        );
+    function dateLabel(ts) {
+        return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
     }
 
-    function timeLabel(timestamp) {
-        return new Date(timestamp).toLocaleTimeString(
-            undefined,
-            {
-                hour: 'numeric',
-                minute: '2-digit'
-            }
-        );
+    function timeLabel(ts) {
+        return new Date(ts).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
     }
 
     const deviceId = read(PREFIX + 'deviceId', null) || uid();
-
     save(PREFIX + 'deviceId', deviceId);
 
     /* =======================================================
-       CATEGORIES
-
-       The existing category IDs are preserved.
-
-       Physical map positions are no longer defined here.
+       CATEGORIES & CLASSIC 8x4 STORE GRID ZONES (v1 Exact IDs)
        ======================================================= */
 
-    const CATEGORY_DATA = [
-
-        [
-            'milk', 'Milk', '#00bcd4',
-            'milk|soy milk|almond milk|oat milk|chocolate milk|' +
-            'lactose free milk|evaporated milk|condensed milk'
-        ],
-
-        [
-            'cream_cheese', 'Cream Cheese', '#4dd0e1',
-            'cream cheese|neufchatel'
-        ],
-
-        [
-            'eggs_cheese', 'Eggs & Cheese', '#d6a700',
-            'egg|eggs|cheddar|mozzarella|swiss|provolone|' +
-            'american cheese|cheese slice|cheese slices|' +
-            'shredded cheese|cheese block|cheese stick|' +
-            'string cheese|colby jack|pepper jack|' +
-            'monterey jack|muenster|havarti|gouda'
-        ],
-
-        [
-            'frozen_waffles_pbj',
-            'Frozen Waffles + PBJ',
-            '#8d6e63',
-
-            'frozen waffle|frozen waffles|waffle|waffles|' +
-            'pancake|pancake mix|french toast|peanut butter|' +
-            'jam|jelly|nutella|fluff|marshmallow fluff|' +
-            'honey|syrup|maple syrup|pb&j|pbj'
-        ],
-
-        [
-            'frozen_foods', 'Frozen Foods', '#429bdc',
-
-            'frozen entree|frozen entrée|frozen pot pie|' +
-            'frozen mac|frozen lasagna|frozen comfort food|' +
-            'frozen meal|frozen dinner|frozen tv dinner|' +
-            'frozen fish stick|frozen corndog|' +
-            'frozen corn dog|frozen snack'
-        ],
-
-        [
-            'frozen_veggie', 'Frozen Veggies', '#43a047',
-
-            'frozen vegetable|frozen vegetables|' +
-            'frozen veggie|frozen vegetarian|' +
-            'frozen broccoli|frozen spinach|' +
-            'frozen mixed vegetable|frozen peas|' +
-            'frozen corn|veggie burger|veggie patty|' +
-            'veggie nugget|meatless|plant based frozen'
-        ],
-
-        [
-            'frozen_pizza', 'Frozen Pizza', '#e53935',
-
-            'frozen pizza|pizza rolls|pizza bites|' +
-            'pizza bagel|pocket pizza|microwave pizza'
-        ],
-
-        [
-            'hair_body', 'Hair/Body', '#8d6e63',
-
-            'shampoo|conditioner|soap|body wash|lotion|' +
-            'deodorant|hair|body|shampoos'
-        ],
-
-        [
-            'stinky', 'Stinky', '#999999',
-
-            'cheese|olives|pickles|fermented|stinky|' +
-            'smelly|garlic|onion'
-        ],
-
-        [
-            'baby_food', 'Baby Food', '#45a7cf',
-
-            'baby food|baby|infant|formula|baby wipes|' +
-            'diapers|pacifier|yogurt pouch|yogurt pouches|' +
-            'drinkable yogurt|yogurt tube|yogurt tubes|' +
-            'go-gurt|baby yogurt|kids yogurt'
-        ],
-
-        [
-            'frozen', 'Frozen', '#2196f3',
-
-            'frozen fruit|frozen fruits|' +
-            'frozen chicken nuggets|frozen fries|' +
-            'frozen burrito|frozen berry|frozen|' +
-            'frozen blueberries|frozen strawberries'
-        ],
-
-        [
-            'dessert', 'Dessert', '#e91e63',
-
-            'ice cream|popsicle|popsicles|frozen yogurt|' +
-            'sherbet|sorbet|gelato|frozen cake|frozen pie|' +
-            'ice cream cake|ice cream sandwich|' +
-            'ice cream bar|pudding|gelatin|jello'
-        ],
-
-        [
-            'bread', 'Bread', '#8d6e63',
-
-            'bread|tortilla|pita|naan|roll|bun|rye bread|' +
-            'wheat bread|white bread|pumpernickel|' +
-            'baguette|croissant|bagel|english muffin|' +
-            'ciabatta|focaccia|sourdough|loaf'
-        ],
-
-        [
-            'orange_juice', 'Orange Juice', '#ef8b00',
-
-            'orange juice|oj'
-        ],
-
-        [
-            'dental', 'Dental', '#3978b9',
-
-            'toothbrush|toothpaste|floss|mouthwash|' +
-            'dental|tooth'
-        ],
-
-        [
-            'tubby_yogurt', 'Tubby Yogurt', '#269ac9',
-
-            'yogurt|yogurt tub|yogurt tubs|greek yogurt|' +
-            'plain yogurt|vanilla yogurt|large yogurt'
-        ],
-
-        [
-            'bars', 'Bars', '#a1887f',
-
-            'granola bar|protein bar|breakfast bar|' +
-            'nutrigrain|nature valley|clif bar|' +
-            'kind bar|granola|bar'
-        ],
-
-        [
-            'wheaties', 'Wheaties', '#ee9200',
-
-            'wheaties|shredded wheat|wheat cereal|' +
-            'raisin bran|bran flakes|grape nuts|' +
-            'cream of wheat|oatmeal|cereal'
-        ],
-
-        [
-            'cheerios_foofy', 'Cheerios & Foofy', '#e57373',
-
-            'cheerios|fruit loops|froot loops|' +
-            'frosted flakes|cocoa puffs|cinnamon toast crunch|' +
-            'lucky charms|puff cereal|fruity cereal|' +
-            'sugar cereal|rice krispies|corn flakes'
-        ],
-
-        [
-            'meatz', 'MEATZ', '#d32f2f',
-
-            'chicken|beef|pork|steak|ground beef|' +
-            'ground turkey|bacon|sausage|ham|turkey|' +
-            'lamb|ribs|brisket|roast|meat|salmon|' +
-            'tuna|shrimp|fish|seafood|crab|lobster|' +
-            'scallops|tilapia|cod|catfish|hot dog|' +
-            'hot dogs|pepperoni|salami|prosciutto|' +
-            'deli meat|chicken breast|chicken thigh|' +
-            'chicken wings|chicken wing'
-        ],
-
-        [
-            'canned_beans', 'Canned Beans', '#78909c',
-
-            'canned bean|canned beans|black bean|' +
-            'black beans|kidney bean|kidney beans|' +
-            'pinto bean|pinto beans|chickpea|chickpeas|' +
-            'garbanzo|lentil|lentils|refried bean|refried beans'
-        ],
-
-        [
-            'dry_pasta', 'Dry Pasta', '#5366b1',
-
-            'spaghetti|penne|rigatoni|fettuccine|' +
-            'linguine|angel hair|pasta|noodle|noodles|' +
-            'elbow macaroni|rotini|farfalle|orzo|' +
-            'ditalini|stelline|lasagna noodle|lasagna noodles'
-        ],
-
-        [
-            'kid_pasta', 'Kid Pasta', '#ee9d43',
-
-            'mac and cheese|spaghetti-os|spaghettios|' +
-            'kid pasta|dino shapes|princess pasta|easy mac'
-        ],
-
-        [
-            'canned_veggies', 'Canned Veggies', '#ed8161',
-
-            'canned vegetable|canned vegetables|' +
-            'canned corn|canned peas|canned green bean|' +
-            'canned green beans|canned carrot|' +
-            'canned carrots|canned mushroom|' +
-            'canned mushrooms|canned spinach|' +
-            'canned mixed vegetable|canned mixed vegetables'
-        ],
-
-        [
-            'foreign_things', 'Foreign', '#b76dc6',
-
-            'soy sauce|teriyaki|sriracha|curry|kimchi|' +
-            'sushi|wasabi|hoisin|fish sauce|coconut milk|' +
-            'chickpea|naan|pita|tahini|hummus|falafel|' +
-            'tortilla|salsa|taco|enchilada|quesadilla'
-        ],
-
-        [
-            'nice_cheeses', 'Nice Cheeses', '#e91e63',
-
-            'parmesan|asiago|ricotta|provolone|gouda|' +
-            'brie|camembert|pecorino|manchego|fontina|' +
-            'gruyere|havarti|mascarpone|burrata|' +
-            'fresh mozzarella|mozzarella ball'
-        ],
-
-        [
-            'tortellini_pesto', 'Tortellini & Pesto', '#52a755',
-
-            'tortellini|pesto|ravioli|manicotti|' +
-            'cannelloni|gnocchi|agnolotti'
-        ],
-
-        [
-            'tofu_juices', 'Tofu & Juices', '#65ad69',
-
-            'tofu|tempeh|seitan|veggie burger|plant based|' +
-            'apple juice|grape juice|cranberry juice|' +
-            'grapefruit juice|grapefruit|vegetable juice|' +
-            'tomato juice|juice|lemonade|iced tea'
-        ],
-
-        [
-            'produce', 'Produce', '#4caf50',
-
-            'apple|banana|lettuce|tomato|onion|potato|' +
-            'carrot|broccoli|spinach|kale|celery|' +
-            'cucumber|avocado|garlic|ginger|lemon|lime|' +
-            'orange|grapes|strawberry|strawberries|' +
-            'blueberry|blueberries|raspberry|raspberries|' +
-            'blackberry|blackberries|cilantro|parsley|' +
-            'basil|zucchini|squash|cabbage|cauliflower|' +
-            'corn|green beans|peas|asparagus|eggplant|' +
-            'melon|watermelon|pineapple|mango|peach|' +
-            'plum|pear|kiwi|mushroom|sweet potato|' +
-            'bell pepper|jalapeno|beet|turnip|parsnip|' +
-            'herb|salad|sprouts|brussels sprouts'
-        ]
+    const CATEGORIES = [
+        { id: 'milk', label: 'Milk', color: '#00bcd4', cols: ['A'], rows: [1], keywords: ['milk', 'soy milk', 'almond milk', 'oat milk', 'chocolate milk', 'lactose free milk', 'evaporated milk', 'condensed milk'] },
+        { id: 'cream_cheese', label: 'Cream Cheese', color: '#4dd0e1', cols: ['B'], rows: [1], keywords: ['cream cheese', 'neufchatel'] },
+        { id: 'eggs_cheese', label: 'Eggs & Cheese', color: '#d6a700', cols: ['A'], rows: [2], keywords: ['egg', 'eggs', 'cheddar', 'mozzarella', 'swiss', 'american cheese', 'cheese slice', 'cheese slices', 'shredded cheese', 'cheese block', 'cheese stick', 'string cheese', 'colby jack', 'pepper jack', 'monterey jack', 'muenster'] },
+        { id: 'frozen_waffles_pbj', label: 'Frozen Waffles + PBJ', color: '#8d6e63', cols: ['C'], rows: [2], keywords: ['frozen waffle', 'frozen waffles', 'waffle', 'waffles', 'pancake', 'pancake mix', 'french toast', 'peanut butter', 'jam', 'jelly', 'nutella', 'fluff', 'marshmallow fluff', 'honey', 'syrup', 'maple syrup', 'pb&j', 'pbj'] },
+        { id: 'frozen_foods', label: 'Frozen Foods', color: '#429bdc', cols: ['B'], rows: [2], keywords: ['frozen entree', 'frozen entrée', 'frozen pot pie', 'frozen mac', 'frozen lasagna', 'frozen comfort food', 'frozen meal', 'frozen dinner', 'frozen tv dinner', 'frozen fish stick', 'frozen corndog', 'frozen corn dog', 'frozen snack'] },
+        { id: 'frozen_veggie', label: 'Frozen Veggies', color: '#43a047', cols: ['B'], rows: [3], keywords: ['frozen vegetable', 'frozen vegetables', 'frozen veggie', 'frozen vegetarian', 'frozen broccoli', 'frozen spinach', 'frozen mixed vegetable', 'frozen peas', 'frozen corn', 'veggie burger', 'veggie patty', 'veggie nugget', 'meatless', 'plant based frozen'] },
+        { id: 'frozen_pizza', label: 'Frozen Pizza', color: '#e53935', cols: ['B'], rows: [4], keywords: ['frozen pizza', 'pizza rolls', 'pizza bites', 'pizza bagel', 'pocket pizza', 'microwave pizza'] },
+        { id: 'hair_body', label: 'Hair/Body', color: '#8d6e63', cols: ['D'], rows: [2], keywords: ['shampoo', 'conditioner', 'soap', 'body wash', 'lotion', 'deodorant', 'hair', 'body', 'shampoos'] },
+        { id: 'stinky', label: 'Stinky', color: '#999999', cols: ['D'], rows: [3], keywords: ['cheese', 'olives', 'pickles', 'fermented', 'stinky', 'smelly'] },
+        { id: 'baby_food', label: 'Baby Food', color: '#45a7cf', cols: ['D'], rows: [4], keywords: ['baby food', 'baby', 'infant', 'formula', 'baby wipes', 'diapers', 'pacifier', 'yogurt pouch', 'yogurt pouches', 'drinkable yogurt', 'yogurt tube', 'yogurt tubes', 'go-gurt', 'baby yogurt', 'kids yogurt'] },
+        { id: 'frozen', label: 'Frozen', color: '#2196f3', cols: ['A'], rows: [3], keywords: ['frozen fruit', 'frozen fruits', 'frozen chicken nuggets', 'frozen fries', 'frozen burrito', 'frozen berry', 'frozen blueberries', 'frozen strawberries', 'frozen'] },
+        { id: 'dessert', label: 'Dessert', color: '#e91e63', cols: ['A'], rows: [4], keywords: ['ice cream', 'popsicle', 'popsicles', 'frozen yogurt', 'sherbet', 'sorbet', 'gelato', 'frozen cake', 'frozen pie', 'ice cream cake', 'ice cream sandwich', 'ice cream bar', 'pudding', 'gelatin', 'jello'] },
+        { id: 'bread', label: 'Bread', color: '#8d6e63', cols: ['C'], rows: [3, 4], keywords: ['bread', 'tortilla', 'pita', 'naan', 'roll', 'bun', 'rye bread', 'wheat bread', 'white bread', 'pumpernickel', 'baguette', 'croissant', 'bagel', 'english muffin', 'ciabatta', 'focaccia', 'sourdough', 'loaf'] },
+        { id: 'orange_juice', label: 'Orange Juice', color: '#ef8b00', cols: ['C'], rows: [1], keywords: ['orange juice', 'oj'] },
+        { id: 'dental', label: 'Dental', color: '#3978b9', cols: ['D'], rows: [1], keywords: ['toothbrush', 'toothpaste', 'floss', 'mouthwash', 'dental', 'tooth'] },
+        { id: 'tubby_yogurt', label: 'Tubby Yogurt', color: '#269ac9', cols: ['E'], rows: [1], keywords: ['yogurt', 'yogurt tub', 'yogurt tubs', 'greek yogurt', 'plain yogurt', 'vanilla yogurt', 'large yogurt'] },
+        { id: 'bars', label: 'Bars', color: '#a1887f', cols: ['E'], rows: [2], keywords: ['granola bar', 'protein bar', 'breakfast bar', 'nutrigrain', 'nature valley', 'clif bar', 'kind bar', 'granola', 'bar'] },
+        { id: 'wheaties', label: 'Wheaties', color: '#ee9200', cols: ['E'], rows: [3], keywords: ['wheaties', 'shredded wheat', 'wheat cereal', 'raisin bran', 'bran flakes', 'grape nuts', 'cream of wheat', 'oatmeal', 'cereal'] },
+        { id: 'cheerios_foofy', label: 'Cheerios & Foofy', color: '#e57373', cols: ['E'], rows: [4], keywords: ['cheerios', 'fruit loops', 'froot loops', 'frosted flakes', 'cocoa puffs', 'cinnamon toast crunch', 'lucky charms', 'puff cereal', 'fruity cereal', 'sugar cereal', 'rice krispies', 'corn flakes'] },
+        { id: 'meatz', label: 'MEATZ', color: '#d32f2f', cols: ['F', 'G'], rows: [1], keywords: ['chicken', 'beef', 'pork', 'steak', 'ground beef', 'ground turkey', 'bacon', 'sausage', 'ham', 'turkey', 'lamb', 'ribs', 'brisket', 'roast', 'meat', 'salmon', 'tuna', 'shrimp', 'fish', 'seafood', 'crab', 'lobster', 'scallops', 'tilapia', 'cod', 'catfish', 'hot dog', 'hot dogs', 'pepperoni', 'salami', 'prosciutto', 'deli meat', 'chicken breast', 'chicken thigh', 'chicken wings', 'chicken wing'] },
+        { id: 'canned_beans', label: 'Canned Beans', color: '#78909c', cols: ['F'], rows: [2], keywords: ['canned bean', 'canned beans', 'black bean', 'black beans', 'kidney bean', 'kidney beans', 'pinto bean', 'pinto beans', 'chickpea', 'chickpeas', 'garbanzo', 'lentil', 'lentils', 'refried bean', 'refried beans'] },
+        { id: 'dry_pasta', label: 'Dry Pasta', color: '#5366b1', cols: ['F'], rows: [3, 4], keywords: ['spaghetti', 'penne', 'rigatoni', 'fettuccine', 'linguine', 'angel hair', 'pasta', 'noodle', 'noodles', 'elbow macaroni', 'rotini', 'farfalle', 'orzo', 'ditalini', 'stelline', 'lasagna noodle', 'lasagna noodles'] },
+        { id: 'kid_pasta', label: 'Kid Pasta', color: '#ee9d43', cols: ['G'], rows: [2], keywords: ['mac and cheese', 'spaghetti-os', 'spaghettios', 'kid pasta', 'dino shapes', 'princess pasta', 'animal pasta', 'easy mac'] },
+        { id: 'canned_veggies', label: 'Canned Veggies', color: '#ed8161', cols: ['G'], rows: [3], keywords: ['canned vegetable', 'canned vegetables', 'canned corn', 'canned peas', 'canned green bean', 'canned green beans', 'canned carrot', 'canned carrots', 'canned mushroom', 'canned mushrooms', 'canned spinach', 'canned mixed vegetable', 'canned mixed vegetables'] },
+        { id: 'foreign_things', label: 'Foreign', color: '#b76dc6', cols: ['G'], rows: [4], keywords: ['soy sauce', 'teriyaki', 'sriracha', 'curry', 'kimchi', 'sushi', 'wasabi', 'hoisin', 'fish sauce', 'coconut milk', 'tahini', 'hummus', 'falafel', 'salsa', 'taco', 'enchilada', 'quesadilla'] },
+        { id: 'nice_cheeses', label: 'Nice Cheeses', color: '#e91e63', cols: ['H'], rows: [1], keywords: ['parmesan', 'asiago', 'ricotta', 'provolone', 'gouda', 'brie', 'camembert', 'pecorino', 'manchego', 'fontina', 'gruyere', 'havarti', 'mascarpone', 'burrata', 'fresh mozzarella', 'mozzarella ball'] },
+        { id: 'tortellini_pesto', label: 'Tortellini & Pesto', color: '#52a755', cols: ['H'], rows: [2], keywords: ['tortellini', 'pesto', 'ravioli', 'manicotti', 'cannelloni', 'gnocchi', 'agnolotti'] },
+        { id: 'tofu_juices', label: 'Tofu & Juices', color: '#65ad69', cols: ['H'], rows: [3], keywords: ['tofu', 'tempeh', 'seitan', 'plant based', 'apple juice', 'grape juice', 'cranberry juice', 'grapefruit juice', 'grapefruit', 'vegetable juice', 'tomato juice', 'juice', 'lemonade', 'iced tea'] },
+        { id: 'produce', label: 'Produce', color: '#4caf50', cols: ['H'], rows: [4], keywords: ['apple', 'banana', 'lettuce', 'tomato', 'onion', 'potato', 'carrot', 'broccoli', 'spinach', 'kale', 'celery', 'cucumber', 'avocado', 'garlic', 'ginger', 'lemon', 'lime', 'orange', 'grapes', 'strawberry', 'strawberries', 'blueberry', 'blueberries', 'raspberry', 'raspberries', 'blackberry', 'blackberries', 'cilantro', 'parsley', 'basil', 'zucchini', 'squash', 'cabbage', 'cauliflower', 'corn', 'green beans', 'peas', 'asparagus', 'eggplant', 'melon', 'watermelon', 'pineapple', 'mango', 'peach', 'plum', 'pear', 'kiwi', 'mushroom', 'sweet potato', 'bell pepper', 'jalapeno', 'beet', 'turnip', 'parsnip', 'herb', 'salad', 'sprouts', 'brussels sprouts'] }
     ];
 
-    const CATEGORIES = CATEGORY_DATA.map(
-        ([id, label, color, keywords]) => ({
-            id,
-            label,
-            color,
-            keywords: keywords.split('|')
-        })
-    );
-
-    const OTHER = {
-        id: 'other',
-        label: 'Other',
-        color: '#8b978e'
-    };
+    const OTHER = { id: 'other', label: 'Other', color: '#8b978e' };
 
     const categoryMatchers = [];
-
     for (const category of CATEGORIES) {
         for (const keyword of category.keywords) {
-            const escaped = keyword.replace(
-                /[.*+?^${}()|[\]\\]/g,
-                '\\$&'
-            );
-
+            const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
             categoryMatchers.push({
                 category,
                 keyword,
-                regex: new RegExp(
-                    '(^|[^a-z0-9])' +
-                    escaped +
-                    '(?:s|es)?(?=$|[^a-z0-9])',
-                    'i'
-                )
+                regex: new RegExp('(^|[^a-z0-9])' + escaped + '(?:s|es)?(?=$|[^a-z0-9])', 'i')
             });
         }
     }
-
-    categoryMatchers.sort(
-        (a, b) => b.keyword.length - a.keyword.length
-    );
+    categoryMatchers.sort((a, b) => b.keyword.length - a.keyword.length);
 
     function categoryFor(name, overrides = state.categoryOverrides) {
         const key = cleanName(name);
-
-        const override = overrides[key];
-
+        const override = overrides?.[key];
         if (override === 'other') return OTHER;
-
-        const assigned = CATEGORIES.find(c => c.id === override);
-
-        if (assigned) return assigned;
-
-        const match = categoryMatchers.find(
-            matcher => matcher.regex.test(key)
-        );
-
+        if (override) {
+            const assigned = CATEGORIES.find(c => c.id === override || c.label === override);
+            if (assigned) return assigned;
+        }
+        const match = categoryMatchers.find(m => m.regex.test(key));
         return match?.category || OTHER;
     }
 
     /* =======================================================
-       APPLICATION STATE
+       APPLICATION STATE & PERSISTENT OFFLINE QUEUE
        ======================================================= */
 
     function defaultStore() {
-        return {
-            id: 'stop-and-shop',
-            name: 'Stop & Shop',
-            direction: 'auto',
-            calibration: {}
-        };
+        return { id: 'stop-and-shop', name: 'Stop & Shop', direction: 'auto', calibration: {} };
     }
 
     function normalizeState(data = {}) {
+        const overrides = (data.categoryOverrides && typeof data.categoryOverrides === 'object')
+            ? { ...data.categoryOverrides }
+            : {};
+
+        const items = Array.isArray(data.items)
+            ? data.items.filter(Boolean).map(item => ({
+                ...item,
+                id: item.id || uid(),
+                name: String(item.name || '').trim(),
+                completed: Boolean(item.completed),
+                category: item.category || categoryFor(item.name, overrides).label,
+                checkedAt: item.checkedAt ?? null
+            }))
+            : [];
+
+        const trips = Array.isArray(data.trips)
+            ? data.trips.filter(Boolean).map(trip => ({
+                ...trip,
+                id: trip.id || uid(),
+                date: trip.date || new Date().toISOString(),
+                items: Array.isArray(trip.items) ? trip.items : []
+            }))
+            : [];
+
         return {
-            items: Array.isArray(data.items) ? data.items : [],
-            trips: Array.isArray(data.trips) ? data.trips : [],
-
-            categoryOverrides: data.categoryOverrides || {},
-
-            categoryOrder: Array.isArray(data.categoryOrder)
-                ? data.categoryOrder
-                : []
+            items,
+            trips,
+            categoryOverrides: overrides,
+            categoryOrder: Array.isArray(data.categoryOrder) ? [...data.categoryOrder] : []
         };
     }
 
-    let state = normalizeState({
+    let confirmedState = normalizeState({
         items: read('groceryItems', []),
         trips: read('trips', []),
         categoryOverrides: read('categoryOverrides', {}),
         categoryOrder: read('categoryOrder', [])
     });
 
+    let pendingOps = read(PREFIX + 'pendingOps', []);
+    if (!Array.isArray(pendingOps)) pendingOps = [];
+
+    function applyOp(prev, op) {
+        const base = normalizeState(prev);
+        switch (op.type) {
+            case 'add':
+                if (base.items.some(i => i.id === op.item.id)) return base;
+                return { ...base, items: [...base.items, op.item] };
+
+            case 'toggle':
+                return {
+                    ...base,
+                    items: base.items.map(i =>
+                        i.id === op.id
+                            ? { ...i, completed: op.completed, checkedAt: op.completed ? op.checkedAt : null }
+                            : i
+                    )
+                };
+
+            case 'edit':
+                return {
+                    ...base,
+                    items: base.items.map(i =>
+                        i.id === op.id
+                            ? { ...i, name: op.name, category: categoryFor(op.name, base.categoryOverrides).label }
+                            : i
+                    )
+                };
+
+            case 'delete':
+                return { ...base, items: base.items.filter(i => i.id !== op.id) };
+
+            case 'override': {
+                const overrides = { ...base.categoryOverrides };
+                if (op.categoryId === null) {
+                    delete overrides[op.key];
+                } else {
+                    overrides[op.key] = op.categoryId;
+                }
+                return {
+                    ...base,
+                    categoryOverrides: overrides,
+                    items: base.items.map(i =>
+                        cleanName(i.name) === op.key
+                            ? { ...i, category: categoryFor(i.name, overrides).label }
+                            : i
+                    )
+                };
+            }
+
+            case 'reorder':
+                return {
+                    ...base,
+                    categoryOrder: [
+                        ...op.visible,
+                        ...base.categoryOrder.filter(l => !op.visible.includes(l))
+                    ]
+                };
+
+            case 'completeTrip': {
+                if (base.trips.some(t => t.id === op.tripId)) return base;
+                const idSet = new Set(op.completedIds);
+                const purchased = base.items.filter(i => i.completed && idSet.has(i.id));
+                if (!purchased.length) return base;
+
+                const trip = {
+                    id: op.tripId,
+                    date: new Date(op.finishedAt).toISOString(),
+                    storeId: op.storeId,
+                    storeName: op.storeName,
+                    items: purchased.map(i => ({
+                        name: i.name,
+                        section: categoryFor(i.name, base.categoryOverrides).label,
+                        checkedAt: i.checkedAt || null
+                    }))
+                };
+                const purchasedIds = new Set(purchased.map(i => i.id));
+                return {
+                    ...base,
+                    trips: [...base.trips, trip],
+                    items: base.items.filter(i => !purchasedIds.has(i.id))
+                };
+            }
+
+            default:
+                return base;
+        }
+    }
+
+    function computeState() {
+        return pendingOps.reduce((acc, op) => applyOp(acc, op), confirmedState);
+    }
+
+    let state = computeState();
+
     let stores = read(PREFIX + 'stores', [defaultStore()]);
+    if (!Array.isArray(stores) || !stores.length) stores = [defaultStore()];
 
-    if (!stores.length) stores = [defaultStore()];
-
-    let storeId = read(
-        PREFIX + 'selectedStore',
-        stores[0].id
-    );
-
+    let storeId = read(PREFIX + 'selectedStore', stores[0].id);
     let learnedTrips = read(PREFIX + 'learningTrips', []);
+    if (!Array.isArray(learnedTrips)) learnedTrips = [];
 
     let session = read(PREFIX + 'session', null);
-
     if (session) {
-        session.active = false;
-        storeId = session.storeId;
+        storeId = session.storeId || storeId;
+        const lastActivity = session.resumedAt || session.startedAt || 0;
+        if (session.active && Date.now() - lastActivity > SETTINGS.maxSessionHours * 3600000) {
+            session.active = false;
+        }
     }
-
-    if (!stores.some(s => s.id === storeId)) {
-        storeId = stores[0].id;
-    }
+    if (!stores.some(s => s.id === storeId)) storeId = stores[0].id;
 
     let listMode = read(PREFIX + 'listMode', 'categories');
-
+    let mapMode = read(PREFIX + 'mapMode', 'grid');
     let currentView = 'list';
-
-    let collapsed = new Set(
-        read('collapsedCategories', [])
-    );
+    let collapsed = new Set(read('collapsedCategories', []));
+    let openOverlayZoneId = null;
 
     let model = new Map();
-
     let storeTrips = [];
-
     let geometry = null;
-
     let sortable = null;
 
-    let transactionBusy = false;
-
+    let syncBusy = false;
     let firebaseReady = false;
-
     let db = null;
     let syncDoc = null;
     let learningCollection = null;
     let storeCollection = null;
-
     let unsubscribeList = null;
     let unsubscribeTrips = null;
     let unsubscribeStores = null;
-
     let learningSyncMessage = '';
 
-    let mapMode = 'list';
-
     let selectedKey = null;
-
     let zoom = 1;
     let panX = 0;
     let panY = 0;
-
     let hitTargets = [];
 
     let latestPosition = null;
     let watchId = null;
     let gpsMessage = '';
-
     let calibrationJob = null;
 
     const canvas = $('store-map');
@@ -666,151 +440,82 @@
         save('categoryOrder', state.categoryOrder);
     }
 
-    function saveStores() {
-        save(PREFIX + 'stores', stores);
-    }
-
-    function saveSession() {
-        save(PREFIX + 'session', session);
-    }
-
-    function saveLearning() {
-        return save(PREFIX + 'learningTrips', learnedTrips);
-    }
+    function savePendingOps() { save(PREFIX + 'pendingOps', pendingOps); }
+    function saveStores() { save(PREFIX + 'stores', stores); }
+    function saveSession() { save(PREFIX + 'session', session); }
+    function saveLearning() { return save(PREFIX + 'learningTrips', learnedTrips); }
 
     /* =======================================================
-       FIREBASE
+       FIREBASE & OFFLINE-SAFE SYNC ENGINE
        ======================================================= */
 
     function disconnectFirebase() {
         if (unsubscribeList) unsubscribeList();
         if (unsubscribeTrips) unsubscribeTrips();
         if (unsubscribeStores) unsubscribeStores();
-
-        unsubscribeList = null;
-        unsubscribeTrips = null;
-        unsubscribeStores = null;
-
+        unsubscribeList = unsubscribeTrips = unsubscribeStores = null;
         firebaseReady = false;
     }
 
-    async function connectFirebase() {
+    function connectFirebase() {
         disconnectFirebase();
-
         db = firebase.firestore();
 
-        syncDoc = db
-            .collection(CONFIG.collection)
-            .doc(CONFIG.document);
+        db.enablePersistence({ synchronizeTabs: true }).catch(err => {
+            if (err.code !== 'failed-precondition' && err.code !== 'unimplemented') {
+                console.warn('Firestore offline persistence:', err);
+            }
+        });
 
+        syncDoc = db.collection(CONFIG.collection).doc(CONFIG.document);
         learningCollection = syncDoc.collection('learningTrips');
-
         storeCollection = syncDoc.collection('learningStores');
+        firebaseReady = true;
 
-        report('Connecting to Firebase…');
+        report('Syncing with Firebase…');
 
-        try {
-            await db.runTransaction(async tx => {
-                const snapshot = await tx.get(syncDoc);
-
-                if (!snapshot.exists) {
-                    tx.set(syncDoc, state);
-                }
-            });
-
-            firebaseReady = true;
-
-            unsubscribeList = syncDoc.onSnapshot(
-                snapshot => {
-                    if (!snapshot.exists) return;
-
-                    if (transactionBusy) return;
-
-                    state = normalizeState(snapshot.data());
-
+        unsubscribeList = syncDoc.onSnapshot(
+            snapshot => {
+                if (snapshot.exists) {
+                    confirmedState = normalizeState(snapshot.data());
+                    state = computeState();
                     saveState();
                     renderAll();
-
-                    if (!snapshot.metadata.fromCache) {
-                        report('');
-                    }
-                },
-
-                error => {
-                    console.error(error);
-
-                    report(
-                        'Firebase list synchronization unavailable.',
-                        true
-                    );
                 }
-            );
 
-            const initial = await syncDoc.get();
-
-            if (initial.exists) {
-                state = normalizeState(initial.data());
-                saveState();
+                if (pendingOps.length) {
+                    flushPendingOps();
+                } else if (!snapshot.metadata.fromCache) {
+                    report('');
+                } else {
+                    report('Using cached list (offline)', false, true);
+                }
+            },
+            err => {
+                console.error('Firestore listener error:', err);
+                report('Offline or sync blocked — working locally.', true, true);
             }
+        );
 
-            if (LEARNING_CLOUD) {
-                connectLearningCloud();
-            }
-
-            report('');
-
-            renderAll();
-
-        } catch (error) {
-            firebaseReady = false;
-
-            console.error(error);
-
-            report(
-                'Cannot connect to Firebase. ' +
-                'Check configuration, connection and permissions.',
-                true
-            );
-        }
+        if (LEARNING_CLOUD) connectLearningCloud();
+        if (pendingOps.length) flushPendingOps();
     }
 
     function initializeFirebase() {
-        if (
-            !window.firebase ||
-            CONFIG.firebase.apiKey === 'YOUR_FIREBASE_API_KEY'
-        ) {
-            report(
-                'Restore your Firebase configuration in index.html.',
-                true
-            );
-
+        if (!window.firebase || !CONFIG?.firebase || CONFIG.firebase.apiKey === 'YOUR_FIREBASE_API_KEY') {
+            report('Local-only mode (Firebase config missing).', true);
             return;
         }
-
         try {
-            firebase.initializeApp(CONFIG.firebase);
+            if (!firebase.apps.length) firebase.initializeApp(CONFIG.firebase);
 
             if (CONFIG.requireAuthentication) {
                 $('app-content').classList.add('hidden');
-
                 firebase.auth().onAuthStateChanged(user => {
                     disconnectFirebase();
-
-                    $('auth-panel').classList.toggle(
-                        'hidden',
-                        Boolean(user)
-                    );
-
-                    $('app-content').classList.toggle(
-                        'hidden',
-                        !user
-                    );
-
-                    $('sign-out').classList.toggle(
-                        'hidden',
-                        !user
-                    );
-
+                    $('auth-panel').classList.toggle('hidden', Boolean(user));
+                    $('app-content').classList.toggle('hidden', !user);
+                    $('sign-out').classList.toggle('hidden', !user);
                     if (user) {
                         connectFirebase();
                     } else {
@@ -818,418 +523,230 @@
                         report('Sign in to access Grocery Gang.');
                     }
                 });
-
             } else {
                 connectFirebase();
             }
-
-        } catch (error) {
-            console.error(error);
-            report('Firebase initialization failed.', true);
+        } catch (err) {
+            console.error(err);
+            report('Firebase init failed — working locally.', true);
         }
     }
 
     $('auth-form').onsubmit = async event => {
         event.preventDefault();
-
         try {
             await firebase.auth().signInWithEmailAndPassword(
                 $('auth-email').value.trim(),
                 $('auth-password').value
             );
-
             $('auth-password').value = '';
             $('auth-message').textContent = '';
-
-        } catch (error) {
-            console.error(error);
-
-            $('auth-message').textContent =
-                'Unable to sign in. Check your account details.';
+        } catch (err) {
+            console.error(err);
+            $('auth-message').textContent = 'Unable to sign in. Check your account details.';
         }
     };
 
     $('sign-out').onclick = async () => {
         pauseShopping();
         disconnectFirebase();
-
         await firebase.auth().signOut();
     };
 
-    /*
-       Mutations are serialized so a rapid succession of
-       checkoffs cannot overtake an earlier transaction.
-
-       The local interface updates optimistically. Firebase
-       confirms the authoritative state after each operation.
-    */
-
-    let confirmedState = state;
-
-    const pendingOperations = [];
-
-    async function mutate(change, options = {}) {
-        if (!firebaseReady) {
-            toast('Waiting for Firebase connection.');
-            renderAll();
-            return false;
-        }
-
-        return new Promise(resolve => {
-            if (!pendingOperations.length) {
-                confirmedState = state;
-            }
-
-            pendingOperations.push({
-                change,
-                options,
-                resolve
-            });
-
-            state = normalizeState(change(state));
-
-            renderAll();
-
-            processOperations();
-        });
+    function queueOp(op) {
+        pendingOps.push(op);
+        savePendingOps();
+        state = computeState();
+        saveState();
+        renderAll();
+        flushPendingOps();
     }
 
-    async function processOperations() {
-        if (transactionBusy) return;
-
-        transactionBusy = true;
-
-        while (pendingOperations.length) {
-            const operation = pendingOperations[0];
-
-            let success = false;
-
-            try {
-                const result = await db.runTransaction(
-                    async tx => {
-                        const snapshot = await tx.get(syncDoc);
-
-                        const previous = normalizeState(
-                            snapshot.data()
-                        );
-
-                        const next = operation.change(previous);
-
-                        const learningTrip =
-                            operation.options.learningTrip;
-
-                        if (learningTrip && LEARNING_CLOUD) {
-                            const completedIds = new Set(
-                                previous.items
-                                    .filter(item => item.completed)
-                                    .map(item => item.id)
-                            );
-
-                            const events = learningTrip.events.filter(
-                                event => completedIds.has(event.itemId)
-                            );
-
-                            if (events.length) {
-                                tx.set(
-                                    learningCollection.doc(
-                                        learningTrip.id
-                                    ),
-                                    {
-                                        ...learningTrip,
-                                        events
-                                    }
-                                );
-                            }
-                        }
-
-                        tx.set(syncDoc, next, { merge: true });
-
-                        return normalizeState(next);
-                    }
-                );
-
-                confirmedState = result;
-                success = true;
-
-                report('');
-
-            } catch (error) {
-                console.error('Transaction failed:', error);
-
-                report(
-                    'A shopping-list change could not be saved. ' +
-                    'Please check your connection.',
-                    true
-                );
-
-                try {
-                    const fresh = await syncDoc.get();
-
-                    if (fresh.exists) {
-                        confirmedState = normalizeState(fresh.data());
-                    }
-                } catch (ignored) {
-                    console.warn(ignored);
-                }
-            }
-
-            pendingOperations.shift();
-
-            state = pendingOperations.reduce(
-                (result, pending) =>
-                    normalizeState(pending.change(result)),
-                confirmedState
-            );
-
-            saveState();
-            renderAll();
-
-            operation.resolve(success);
+    async function flushPendingOps() {
+        if (syncBusy || !pendingOps.length) return;
+        if (!firebaseReady || !syncDoc) {
+            report(`Offline — ${pendingOps.length} change(s) queued locally`, false, true);
+            return;
+        }
+        if (navigator.onLine === false) {
+            report(`Offline — ${pendingOps.length} change(s) queued locally`, false, true);
+            return;
         }
 
-        transactionBusy = false;
+        syncBusy = true;
+        while (pendingOps.length) {
+            const op = pendingOps[0];
+            try {
+                const updated = await db.runTransaction(async tx => {
+                    const snap = await tx.get(syncDoc);
+                    const serverRaw = snap.exists ? snap.data() : {};
+                    const next = applyOp(serverRaw, op);
 
-        try {
-            const refreshed = await syncDoc.get();
+                    if (op.type === 'completeTrip' && op.learningTrip && LEARNING_CLOUD) {
+                        const completedIds = new Set(
+                            normalizeState(serverRaw).items.filter(i => i.completed).map(i => i.id)
+                        );
+                        const events = op.learningTrip.events.filter(e => completedIds.has(e.itemId));
+                        if (events.length) {
+                            tx.set(learningCollection.doc(op.learningTrip.id), { ...op.learningTrip, events });
+                        }
+                    }
 
-            if (!transactionBusy && refreshed.exists) {
-                state = normalizeState(refreshed.data());
+                    // Spread serverRaw first so unknown fields are NEVER dropped
+                    tx.set(syncDoc, { ...serverRaw, ...next });
+                    return next;
+                });
 
-                confirmedState = state;
-
+                confirmedState = updated;
+                pendingOps.shift();
+                savePendingOps();
+                state = computeState();
                 saveState();
                 renderAll();
+            } catch (err) {
+                console.warn('Sync deferred:', err);
+                report(
+                    `Saved locally (${pendingOps.length} pending sync — tap Retry when back online)`,
+                    true,
+                    true
+                );
+                syncBusy = false;
+                return;
             }
-        } catch (error) {
-            console.warn('Refresh deferred:', error);
         }
+
+        syncBusy = false;
+        report('');
     }
 
+    $('retry-sync-btn').onclick = () => {
+        report('Retrying sync…');
+        flushPendingOps();
+    };
+
+    window.addEventListener('online', () => {
+        if (pendingOps.length) flushPendingOps();
+        else report('');
+    });
+
+    setInterval(() => {
+        if (pendingOps.length && navigator.onLine !== false) flushPendingOps();
+    }, 20000);
+
     /* =======================================================
-       LEARNING CLOUD
+       OPTIONAL SHARED LEARNING CLOUD
        ======================================================= */
 
     function connectLearningCloud() {
-        if (!LEARNING_CLOUD) return;
-
-        learningSyncMessage = 'Connecting learning data…';
+        if (!LEARNING_CLOUD || !storeCollection || !learningCollection) return;
+        learningSyncMessage = 'Syncing learning…';
 
         unsubscribeStores = storeCollection.onSnapshot(
             snapshot => {
                 snapshot.forEach(doc => {
                     const incoming = doc.data();
-
                     if (!incoming.id || !incoming.name) return;
-
-                    const index = stores.findIndex(
-                        s => s.id === incoming.id
-                    );
-
-                    if (index === -1) {
-                        stores.push(incoming);
-                    } else {
-                        stores[index] = incoming;
-                    }
+                    const idx = stores.findIndex(s => s.id === incoming.id);
+                    if (idx === -1) stores.push(incoming);
+                    else stores[idx] = incoming;
                 });
-
                 saveStores();
-
                 refreshStoreSelector();
                 rebuildLearning();
-
             },
-
-            error => {
-                console.error(error);
-
-                learningSyncMessage =
-                    'Store synchronization unavailable';
-
+            err => {
+                console.warn('Store cloud sync unavailable:', err);
+                learningSyncMessage = 'Local learning (cloud denied)';
                 renderShoppingStatus();
             }
         );
 
         unsubscribeTrips = learningCollection.onSnapshot(
             snapshot => {
-                const merged = new Map(
-                    learnedTrips.map(t => [t.id, t])
-                );
-
+                const merged = new Map(learnedTrips.map(t => [t.id, t]));
                 for (const change of snapshot.docChanges()) {
                     const trip = change.doc.data();
-
                     if (change.type === 'removed' || trip.deleted) {
                         merged.delete(change.doc.id);
                         continue;
                     }
-
-                    if (!Array.isArray(trip.events)) continue;
-
-                    merged.set(change.doc.id, trip);
+                    if (Array.isArray(trip.events)) merged.set(change.doc.id, trip);
                 }
-
                 learnedTrips = [...merged.values()];
-
                 saveLearning();
-
                 learningSyncMessage = 'Shared learning';
-
                 rebuildLearning();
-
             },
-
-            error => {
-                console.error(error);
-
-                learningSyncMessage =
-                    'Learning synchronization unavailable';
-
+            err => {
+                console.warn('Learning cloud sync unavailable:', err);
+                learningSyncMessage = 'Local learning (cloud denied)';
                 renderShoppingStatus();
             }
         );
-
-        storeCollection.doc('stop-and-shop').get()
-            .then(snapshot => {
-                const local = stores.find(
-                    s => s.id === 'stop-and-shop'
-                );
-
-                if (!snapshot.exists && local) {
-                    return storeCollection.doc(local.id).set(local);
-                }
-            })
-            .catch(error => console.warn(error));
     }
 
     async function updateStore(change) {
         const original = currentStore();
-
         const local = change(original);
 
-        if (!LEARNING_CLOUD) {
-            stores = stores.map(store =>
-                store.id === local.id ? local : store
-            );
+        stores = stores.map(s => (s.id === local.id ? local : s));
+        saveStores();
+        refreshStoreSelector();
+        rebuildLearning();
 
-            saveStores();
-
-            refreshStoreSelector();
-            rebuildLearning();
-
-            return true;
-        }
-
-        if (!firebaseReady) {
-            toast('Store synchronization is unavailable.');
-            return false;
-        }
+        if (!LEARNING_CLOUD || !firebaseReady || !storeCollection) return true;
 
         try {
-            const updated = await db.runTransaction(
-                async tx => {
-                    const ref = storeCollection.doc(original.id);
-
-                    const snapshot = await tx.get(ref);
-
-                    const previous = snapshot.exists
-                        ? snapshot.data()
-                        : original;
-
-                    const next = change(previous);
-
-                    tx.set(ref, next);
-
-                    return next;
-                }
-            );
-
-            stores = stores.map(store =>
-                store.id === updated.id ? updated : store
-            );
-
-            saveStores();
-
-            refreshStoreSelector();
-            rebuildLearning();
-
+            await db.runTransaction(async tx => {
+                const ref = storeCollection.doc(original.id);
+                const snap = await tx.get(ref);
+                const prev = snap.exists ? snap.data() : original;
+                tx.set(ref, change(prev));
+            });
             return true;
-
-        } catch (error) {
-            console.error(error);
-
-            toast('Unable to save store changes.');
-
-            return false;
+        } catch (err) {
+            console.warn('Cloud store save failed (saved locally):', err);
+            toast('Saved store update locally.');
+            return true;
         }
     }
 
     $('upload-learning').onclick = async () => {
         if (!LEARNING_CLOUD || !firebaseReady) return;
-
-        if (!confirm(
-            'Upload locally saved learning trips, including ' +
-            'their location observations, to your shared ' +
-            'Firebase database?'
-        )) return;
-
+        if (!confirm('Upload locally saved learning trips and store calibrations to Firebase?')) return;
+        const button = $('upload-learning');
+        button.disabled = true;
         try {
-            const button = $('upload-learning');
-
-            button.disabled = true;
-
             for (const store of stores) {
                 const ref = storeCollection.doc(store.id);
-
-                const existing = await ref.get();
-
-                if (!existing.exists) {
-                    await ref.set(store);
-                }
+                if (!(await ref.get()).exists) await ref.set(store);
             }
-
             for (const trip of [...learnedTrips]) {
                 const ref = learningCollection.doc(trip.id);
-
-                const existing = await ref.get();
-
-                if (!existing.exists) {
-                    await ref.set(trip);
-                }
+                if (!(await ref.get()).exists) await ref.set(trip);
             }
-
             toast('Local learning trips uploaded.');
-
-        } catch (error) {
-            console.error(error);
-
-            toast('Upload incomplete. You can retry.');
-
+        } catch (err) {
+            console.error(err);
+            toast('Upload failed. Check Firestore rules or connection.');
         } finally {
-            $('upload-learning').disabled = false;
+            button.disabled = false;
         }
     };
 
     /* =======================================================
-       GROCERY LIST
+       GROCERY LIST ACTIONS
        ======================================================= */
 
     $('item-name').addEventListener('input', event => {
         const name = event.target.value.trim();
-
         const container = $('detected-section');
-
         container.replaceChildren();
-
-        if (name) {
-            container.appendChild(
-                el('span', '', categoryFor(name).label)
-            );
-        }
+        if (name) container.appendChild(el('span', '', categoryFor(name).label));
     });
 
-    async function addItem(name) {
-        name = name.trim();
-
+    function addItem(name) {
+        name = String(name || '').trim();
         if (!name) return;
 
         const item = {
@@ -1240,242 +757,117 @@
             checkedAt: null
         };
 
-        const success = await mutate(previous => ({
-            ...previous,
-            items: [...previous.items, item]
-        }));
-
-        if (success) {
-            notify(name + ' added to the list 🛒');
-            toast('Item added!');
-        }
+        queueOp({ type: 'add', item });
+        notify(name + ' added to the list 🛒');
+        toast('Item added!');
     }
 
     $('item-form').onsubmit = event => {
         event.preventDefault();
-
-        if (!firebaseReady) {
-            toast('Waiting for Firebase connection.');
-            return;
-        }
-
         const input = $('item-name');
-
         const name = input.value.trim();
-
         if (!name) return;
-
         input.value = '';
         $('detected-section').replaceChildren();
-
         addItem(name);
-
         input.focus();
     };
 
-    async function editItem(item) {
+    function editItem(item) {
         const value = prompt('Edit item:', item.name);
+        const name = value?.trim();
+        if (!name || name === item.name) return;
 
-        if (!value?.trim()) return;
+        queueOp({ type: 'edit', id: item.id, name });
 
-        const name = value.trim();
-
-        if (name === item.name) return;
-
-        const success = await mutate(previous => ({
-            ...previous,
-
-            items: previous.items.map(entry =>
-                entry.id === item.id
-                    ? {
-                        ...entry,
-                        name,
-                        category: categoryFor(
-                            name,
-                            previous.categoryOverrides
-                        ).label
-                    }
-                    : entry
-            )
-        }));
-
-        if (success && session) {
-            session.events = session.events.map(event =>
-                event.itemId === item.id
-                    ? {
-                        ...event,
-                        name,
-                        key: normalize(name),
-                        category: categoryFor(name).label
-                    }
-                    : event
+        if (session) {
+            session.events = session.events.map(ev =>
+                ev.itemId === item.id
+                    ? { ...ev, name, key: normalize(name), category: categoryFor(name).label }
+                    : ev
             );
-
             saveSession();
         }
     }
 
-    async function deleteItem(id) {
-        const success = await mutate(previous => ({
-            ...previous,
-            items: previous.items.filter(item => item.id !== id)
-        }));
-
-        if (success && session) {
-            session.events = session.events.filter(
-                event => event.itemId !== id
-            );
-
+    function deleteItem(id) {
+        queueOp({ type: 'delete', id });
+        if (session) {
+            session.events = session.events.filter(ev => ev.itemId !== id);
             saveSession();
             renderShoppingStatus();
         }
     }
 
-    async function toggleComplete(id) {
+    function toggleComplete(id) {
         const item = state.items.find(entry => entry.id === id);
-
-        if (!item || !firebaseReady) {
-            renderAll();
-            return;
-        }
+        if (!item) return;
 
         const completed = !item.completed;
         const checkedAt = Date.now();
 
-        const originalSession = session;
-
-        const priorObservation = session?.events.find(
-            event => event.itemId === id
-        );
-
-        const event = completed && session?.active
-            ? {
-                itemId: item.id,
-                name: item.name,
-                key: normalize(item.name),
-                category: categoryFor(item.name).label,
-                checkedAt,
-                location: usablePosition()
-            }
-            : null;
-
         if (session) {
-            session.events = session.events.filter(
-                entry => entry.itemId !== id
-            );
-
-            if (event) session.events.push(event);
-
-            saveSession();
-        }
-
-        const success = await mutate(previous => ({
-            ...previous,
-
-            items: previous.items.map(entry =>
-                entry.id === id
-                    ? {
-                        ...entry,
-                        completed,
-                        checkedAt: completed ? checkedAt : null
-                    }
-                    : entry
-            )
-        }));
-
-        if (!success && originalSession && originalSession === session) {
-            const actualItem = state.items.find(
-                entry => entry.id === id
-            );
-
-            if (!actualItem?.completed) {
-                session.events = session.events.filter(
-                    entry => entry.itemId !== id
-                );
-
-            } else if (
-                priorObservation &&
-                !session.events.some(entry => entry.itemId === id)
-            ) {
-                session.events.push(priorObservation);
+            session.events = session.events.filter(entry => entry.itemId !== id);
+            if (completed && session.active) {
+                session.events.push({
+                    itemId: item.id,
+                    name: item.name,
+                    key: normalize(item.name),
+                    category: categoryFor(item.name).label,
+                    checkedAt,
+                    location: usablePosition()
+                });
             }
-
             saveSession();
         }
 
-        renderShoppingStatus();
-        renderMap();
+        queueOp({ type: 'toggle', id, completed, checkedAt });
     }
 
     function showCategoryPicker(item) {
         const dialog = $('category-dialog');
         const container = $('category-options');
-
         container.replaceChildren();
 
+        const key = cleanName(item.name);
+
+        const autoOpt = btn('', () => {
+            dialog.close();
+            queueOp({ type: 'override', key, categoryId: null });
+        }, 'category-option');
+        const autoDot = el('span', 'category-dot');
+        autoDot.style.background = '#999999';
+        autoOpt.append(autoDot, document.createTextNode('Auto-detect (Reset)'));
+        container.appendChild(autoOpt);
+
         for (const category of [...CATEGORIES, OTHER]) {
-            const option = btn(
-                '',
-                async () => {
-                    dialog.close();
-
-                    const key = cleanName(item.name);
-
-                    await mutate(previous => ({
-                        ...previous,
-
-                        categoryOverrides: {
-                            ...previous.categoryOverrides,
-                            [key]: category.id
-                        },
-
-                        items: previous.items.map(entry =>
-                            cleanName(entry.name) === key
-                                ? {
-                                    ...entry,
-                                    category: category.label
-                                }
-                                : entry
-                        )
-                    }));
-                },
-                'category-option'
-            );
+            const option = btn('', () => {
+                dialog.close();
+                queueOp({ type: 'override', key, categoryId: category.id });
+            }, 'category-option');
 
             const dot = el('span', 'category-dot');
             dot.style.background = category.color;
-
-            option.append(
-                dot,
-                document.createTextNode(category.label)
-            );
-
+            option.append(dot, document.createTextNode(category.label));
             container.appendChild(option);
         }
 
         dialog.showModal();
     }
 
-    $('close-category-dialog').onclick = () => {
-        $('category-dialog').close();
-    };
+    $('close-category-dialog').onclick = () => $('category-dialog').close();
+    $('category-dialog').addEventListener('click', e => {
+        if (e.target === $('category-dialog')) $('category-dialog').close();
+    });
 
     /* =======================================================
-       SHOPPING SESSION AND GPS
+       SHOPPING SESSION & GPS (Phone-Lock Safe)
        ======================================================= */
 
     function usablePosition() {
         if (!session?.active || !latestPosition) return null;
-
-        if (
-            Date.now() - latestPosition.timestamp >
-            SETTINGS.maxPositionAge
-        ) return null;
-
-        if (latestPosition.accuracy > SETTINGS.maxAccuracy) {
-            return null;
-        }
-
+        if (Date.now() - latestPosition.timestamp > SETTINGS.maxPositionAge) return null;
+        if (latestPosition.accuracy > SETTINGS.maxAccuracy) return null;
         return { ...latestPosition };
     }
 
@@ -1485,67 +877,43 @@
             renderShoppingStatus();
             return;
         }
-
         if (watchId !== null) return;
 
         latestPosition = null;
-        gpsMessage = 'Finding your position…';
+        gpsMessage = 'Finding GPS…';
 
         watchId = navigator.geolocation.watchPosition(
             position => {
                 if (!session?.active) return;
-
                 latestPosition = {
                     lat: position.coords.latitude,
                     lng: position.coords.longitude,
                     accuracy: position.coords.accuracy,
-                    timestamp: position.timestamp
+                    timestamp: position.timestamp || Date.now()
                 };
-
                 gpsMessage = '';
-
                 captureCalibrationReading(latestPosition);
-
                 renderShoppingStatus();
 
-                if (currentView === 'map') {
+                if (currentView === 'map' && mapMode !== 'grid') {
                     drawMap();
                     renderSuggestions();
                 }
-
-                if (
-                    currentView === 'list' &&
-                    listMode === 'route'
-                ) {
-                    renderList();
-                }
             },
-
             error => {
                 latestPosition = null;
-
                 gpsMessage = error.code === 1
-                    ? 'Location denied; learning sequence only'
-                    : 'Waiting for GPS; learning sequence only';
-
+                    ? 'Location denied; learning order only'
+                    : 'Waiting for indoor GPS; learning order';
                 renderShoppingStatus();
             },
-
-            {
-                enableHighAccuracy: true,
-                maximumAge: 2000,
-                timeout: 20000
-            }
+            { enableHighAccuracy: true, maximumAge: 5000, timeout: 25000 }
         );
     }
 
     function stopGPS() {
         cancelCalibration();
-
-        if (watchId !== null) {
-            navigator.geolocation.clearWatch(watchId);
-        }
-
+        if (watchId !== null) navigator.geolocation.clearWatch(watchId);
         watchId = null;
         latestPosition = null;
         gpsMessage = '';
@@ -1553,92 +921,49 @@
 
     function startShopping() {
         if (!session) {
-            session = {
-                id: uid(),
-                storeId,
-                deviceId,
-                startedAt: Date.now(),
-                events: []
-            };
+            session = { id: uid(), storeId, deviceId, startedAt: Date.now(), events: [] };
         }
-
         session.active = true;
         session.resumedAt = Date.now();
-
         saveSession();
-
         startGPS();
-
         renderAll();
     }
 
     function pauseShopping() {
         if (!session) return;
-
         session.active = false;
-
         stopGPS();
         saveSession();
-
         renderAll();
     }
 
-    $('shopping-toggle').onclick = () => {
-        if (session?.active) {
-            pauseShopping();
-        } else {
-            startShopping();
-        }
-    };
+    $('shopping-toggle').onclick = () => (session?.active ? pauseShopping() : startShopping());
 
     $('discard-session').onclick = () => {
-        if (!confirm(
-            'Discard this learning session? ' +
-            'Your grocery list will not change.'
-        )) return;
-
+        if (!confirm('Discard this learning session? Your grocery list will not change.')) return;
         stopGPS();
-
         session = null;
-
         saveSession();
         renderAll();
     };
 
-    let completingTrip = false;
-
-    async function completeTrip() {
-        if (completingTrip) return;
-
-        if (transactionBusy || pendingOperations.length) {
-            toast('Finishing your recent changes. Try again shortly.');
-            return;
-        }
-
-        const completed = state.items.filter(
-            item => item.completed
-        );
-
+    function completeTrip() {
+        const completed = state.items.filter(item => item.completed);
         if (!completed.length) return;
 
         const store = currentStore();
-
-        const completedIds = new Set(
-            completed.map(item => item.id)
-        );
-
+        const completedIds = completed.map(item => item.id);
+        const completedSet = new Set(completedIds);
         const tripId = session?.id || uid();
         const finishedAt = Date.now();
 
         const events = (session?.events || [])
-            .filter(event => completedIds.has(event.itemId))
-            .map(event => {
-                const item = completed.find(
-                    entry => entry.id === event.itemId
-                );
-
+            .filter(ev => completedSet.has(ev.itemId))
+            .map(ev => {
+                const item = completed.find(entry => entry.id === ev.itemId);
                 return {
-                    ...event,
+                    ...ev,
                     name: item.name,
                     key: normalize(item.name),
                     category: categoryFor(item.name).label
@@ -1647,143 +972,64 @@
             .sort((a, b) => a.checkedAt - b.checkedAt);
 
         const learningTrip = events.length
-            ? {
-                id: tripId,
-                storeId: store.id,
-                deviceId,
-                startedAt: session.startedAt,
-                finishedAt,
-                events
-            }
+            ? { id: tripId, storeId: store.id, deviceId, startedAt: session.startedAt, finishedAt, events }
             : null;
 
-        completingTrip = true;
-
-        $('complete-trip-btn').disabled = true;
-
-        if (session) pauseShopping();
-
-        const success = await mutate(
-            previous => {
-                if (
-                    previous.trips.some(trip => trip.id === tripId)
-                ) {
-                    return previous;
-                }
-
-                const purchased = previous.items.filter(
-                    item =>
-                        item.completed &&
-                        completedIds.has(item.id)
-                );
-
-                if (!purchased.length) return previous;
-
-                const trip = {
-                    id: tripId,
-                    date: new Date(finishedAt).toISOString(),
-                    storeId: store.id,
-                    storeName: store.name,
-
-                    items: purchased.map(item => ({
-                        name: item.name,
-
-                        section: categoryFor(
-                            item.name,
-                            previous.categoryOverrides
-                        ).label,
-
-                        checkedAt: item.checkedAt || null
-                    }))
-                };
-
-                const purchasedIds = new Set(
-                    purchased.map(item => item.id)
-                );
-
-                return {
-                    ...previous,
-                    trips: [...previous.trips, trip],
-
-                    items: previous.items.filter(
-                        item => !purchasedIds.has(item.id)
-                    )
-                };
-            },
-
-            { learningTrip }
-        );
-
-        completingTrip = false;
-
-        $('complete-trip-btn').disabled = false;
-
-        if (!success) {
-            toast('Trip not completed. Your session was preserved.');
-            return;
-        }
-
-        const savedTrip = state.trips.find(
-            trip => trip.id === tripId
-        );
-
-        if (learningTrip && savedTrip) {
-            learnedTrips = [
-                learningTrip,
-                ...learnedTrips.filter(trip => trip.id !== tripId)
-            ];
-
+        if (learningTrip) {
+            learnedTrips = [learningTrip, ...learnedTrips.filter(t => t.id !== tripId)];
             saveLearning();
         }
 
         session = null;
-
         saveSession();
         stopGPS();
 
+        queueOp({
+            type: 'completeTrip',
+            tripId,
+            completedIds,
+            finishedAt,
+            storeId: store.id,
+            storeName: store.name,
+            learningTrip
+        });
+
         rebuildLearning();
-
-        if (savedTrip) {
-            notify('Grocery trip completed - heading home!🏡');
-
-            toast(
-                events.length
-                    ? 'Trip completed! Grocery Gang is learning.'
-                    : 'Trip completed!'
-            );
-        }
+        notify('Grocery trip completed - heading home!🏡');
+        toast(events.length ? 'Trip completed! Grocery Gang is learning.' : 'Trip completed!');
     }
 
     $('complete-trip-btn').onclick = completeTrip;
 
-    window.addEventListener('pagehide', () => {
-        if (session?.active) {
-            session.active = false;
-            saveSession();
+    // Sleep/wake friendly: pause GPS radio when phone locks, auto-resume when unlocked
+    document.addEventListener('visibilitychange', () => {
+        if (!session?.active) return;
+        if (document.hidden) {
             stopGPS();
+        } else {
+            if (Date.now() - (session.resumedAt || session.startedAt) > SETTINGS.maxSessionHours * 3600000) {
+                pauseShopping();
+                toast('Shopping session automatically paused.');
+            } else {
+                startGPS();
+                renderShoppingStatus();
+            }
         }
     });
 
     setInterval(() => {
-        if (!session?.active) return;
-
-        if (
-            Date.now() - session.resumedAt >
-            SETTINGS.maxSessionHours * 3600000
-        ) {
+        if (!session?.active || document.hidden) return;
+        if (Date.now() - (session.resumedAt || session.startedAt) > SETTINGS.maxSessionHours * 3600000) {
             pauseShopping();
             toast('Shopping session automatically paused.');
             return;
         }
-
         renderShoppingStatus();
-
-        if (currentView === 'map') {
+        if (currentView === 'map' && mapMode !== 'grid') {
             drawMap();
             renderSuggestions();
         }
-
-    }, 5000);
+    }, 6000);
 
     /* =======================================================
        STORE MANAGEMENT
@@ -1791,35 +1037,23 @@
 
     function refreshStoreSelector() {
         const select = $('store-select');
-
         select.replaceChildren();
-
         for (const store of stores) {
             const option = el('option', '', store.name);
-
             option.value = store.id;
             option.selected = store.id === storeId;
-
             select.appendChild(option);
         }
-
         select.disabled = Boolean(session);
-
         $('add-store').disabled = Boolean(session);
-
-        $('route-direction').value =
-            currentStore().direction || 'auto';
+        $('route-direction').value = currentStore().direction || 'auto';
     }
 
     $('store-select').onchange = event => {
         if (session) return;
-
         storeId = event.target.value;
-
         save(PREFIX + 'selectedStore', storeId);
-
         $('calibration-detail').replaceChildren();
-
         resetMap();
         refreshStoreSelector();
         rebuildLearning();
@@ -1827,250 +1061,114 @@
 
     $('add-store').onclick = async () => {
         if (session) return;
-
         const name = prompt('Store name:')?.trim();
-
         if (!name) return;
 
-        const store = {
-            id: uid(),
-            name,
-            direction: 'auto',
-            calibration: {}
-        };
-
-        if (LEARNING_CLOUD) {
-            try {
-                await storeCollection.doc(store.id).set(store);
-            } catch (error) {
-                console.error(error);
-                toast('Could not create shared store.');
-                return;
-            }
-        }
-
-        if (!stores.some(entry => entry.id === store.id)) {
-            stores.push(store);
-        }
-
+        const store = { id: uid(), name, direction: 'auto', calibration: {} };
+        stores.push(store);
         storeId = store.id;
-
         saveStores();
         save(PREFIX + 'selectedStore', storeId);
 
-        resetMap();
+        if (LEARNING_CLOUD && firebaseReady && storeCollection) {
+            storeCollection.doc(store.id).set(store).catch(() => {});
+        }
 
+        resetMap();
         refreshStoreSelector();
         rebuildLearning();
     };
 
     $('rename-store').onclick = async () => {
-        const name = prompt(
-            'Store name:',
-            currentStore().name
-        )?.trim();
-
+        const name = prompt('Store name:', currentStore().name)?.trim();
         if (!name) return;
-
-        await updateStore(store => ({
-            ...store,
-            name
-        }));
+        await updateStore(store => ({ ...store, name }));
     };
 
     $('route-direction').onchange = async event => {
         const direction = event.target.value;
-
-        await updateStore(store => ({
-            ...store,
-            direction
-        }));
+        await updateStore(store => ({ ...store, direction }));
     };
 
     /* =======================================================
-       GEOGRAPHIC MATH
+       GEOGRAPHIC MATH & SIX-POINT CALIBRATION
        ======================================================= */
 
     function offset(origin, point) {
         return {
-            x:
-                (point.lng - origin.lng) *
-                111320 *
-                Math.cos(origin.lat * RAD),
-
-            y:
-                (point.lat - origin.lat) * 111320
+            x: (point.lng - origin.lng) * 111320 * Math.cos(origin.lat * RAD),
+            y: (point.lat - origin.lat) * 111320
         };
     }
 
     function distance(a, b) {
         if (!a || !b) return Infinity;
-
-        const delta = offset(a, b);
-
-        return Math.hypot(delta.x, delta.y);
+        const d = offset(a, b);
+        return Math.hypot(d.x, d.y);
     }
 
-    function recency(timestamp) {
-        const ageDays = Math.max(
-            0,
-            (Date.now() - timestamp) / DAY
-        );
-
-        return Math.pow(
-            0.5,
-            ageDays / SETTINGS.locationHalfLifeDays
-        );
+    function recency(ts) {
+        const ageDays = Math.max(0, (Date.now() - ts) / DAY);
+        return Math.pow(0.5, ageDays / SETTINGS.locationHalfLifeDays);
     }
 
     function getStoreGeometry() {
-        const calibration = currentStore().calibration || {};
-
-        const {
-            frontLeft: fl,
-            frontRight: fr,
-            backLeft: bl,
-            backRight: br
-        } = calibration;
-
+        const cal = currentStore().calibration || {};
+        const { frontLeft: fl, frontRight: fr, backLeft: bl, backRight: br } = cal;
         if (!fl || !fr || !bl || !br) return null;
 
         const front = distance(fl, fr);
         const back = distance(bl, br);
-
         const left = distance(fl, bl);
         const right = distance(fr, br);
-
         const width = (front + back) / 2;
         const depth = (left + right) / 2;
 
-        const frontVector = offset(fl, fr);
-        const backVector = offset(bl, br);
+        const fv = offset(fl, fr);
+        const bv = offset(bl, br);
+        const lv = offset(fl, bl);
+        const rv = offset(fr, br);
 
-        const leftVector = offset(fl, bl);
-        const rightVector = offset(fr, br);
+        const horiz = { x: (fv.x + bv.x) / 2, y: (fv.y + bv.y) / 2 };
+        const vert = { x: (lv.x + rv.x) / 2, y: (lv.y + rv.y) / 2 };
+        const hLen = Math.hypot(horiz.x, horiz.y);
+        const vLen = Math.hypot(vert.x, vert.y);
+        const det = horiz.x * vert.y - horiz.y * vert.x;
+        const shapeError = Math.abs(horiz.x * vert.x + horiz.y * vert.y) / Math.max(1, hLen * vLen);
 
-        const horizontal = {
-            x: (frontVector.x + backVector.x) / 2,
-            y: (frontVector.y + backVector.y) / 2
-        };
-
-        const vertical = {
-            x: (leftVector.x + rightVector.x) / 2,
-            y: (leftVector.y + rightVector.y) / 2
-        };
-
-        const horizontalLength = Math.hypot(
-            horizontal.x,
-            horizontal.y
-        );
-
-        const verticalLength = Math.hypot(
-            vertical.x,
-            vertical.y
-        );
-
-        const determinant =
-            horizontal.x * vertical.y -
-            horizontal.y * vertical.x;
-
-        const shapeError = Math.abs(
-            horizontal.x * vertical.x +
-            horizontal.y * vertical.y
-        ) / Math.max(1, horizontalLength * verticalLength);
-
-        const valid =
-            width >= 12 &&
-            depth >= 12 &&
-            determinant > 0 &&
-            horizontalLength > 5 &&
-            verticalLength > 5 &&
-            shapeError < 0.45 &&
-            Math.abs(front - back) / width < 0.45 &&
-            Math.abs(left - right) / depth < 0.45;
+        const valid = width >= 12 && depth >= 12 && det > 0 && hLen > 5 && vLen > 5 &&
+            shapeError < 0.5 && Math.abs(front - back) / width < 0.5 && Math.abs(left - right) / depth < 0.5;
 
         const center = {
             lat: (fl.lat + fr.lat + bl.lat + br.lat) / 4,
             lng: (fl.lng + fr.lng + bl.lng + br.lng) / 4
         };
+        const xAxis = { x: horiz.x / Math.max(hLen, 0.001), y: horiz.y / Math.max(hLen, 0.001) };
+        const yAxis = { x: -xAxis.y, y: xAxis.x };
 
-        const xAxis = {
-            x: horizontal.x / Math.max(horizontalLength, 0.001),
-            y: horizontal.y / Math.max(horizontalLength, 0.001)
-        };
-
-        const yAxis = {
-            x: -xAxis.y,
-            y: xAxis.x
-        };
-
-        function local(position) {
-            const delta = offset(center, position);
-
-            return {
-                x: delta.x * xAxis.x + delta.y * xAxis.y,
-
-                y: delta.x * yAxis.x + delta.y * yAxis.y
-            };
+        function local(pos) {
+            const d = offset(center, pos);
+            return { x: d.x * xAxis.x + d.y * xAxis.y, y: d.x * yAxis.x + d.y * yAxis.y };
         }
 
-        function outsideDistance(position) {
-            const point = local(position);
-
-            return Math.hypot(
-                Math.max(0, Math.abs(point.x) - width / 2),
-                Math.max(0, Math.abs(point.y) - depth / 2)
-            );
+        function outsideDistance(pos) {
+            const p = local(pos);
+            return Math.hypot(Math.max(0, Math.abs(p.x) - width / 2), Math.max(0, Math.abs(p.y) - depth / 2));
         }
 
-        return {
-            center,
-            width,
-            depth,
-            valid,
-            local,
-            outsideDistance
-        };
+        return { center, width, depth, valid, local, outsideDistance };
     }
 
-    function boundaryWeight(position) {
-        if (!position) return 0;
-
+    function boundaryWeight(pos) {
+        if (!pos) return 0;
         if (!geometry?.valid) return 1;
-
-        const outside = geometry.outsideDistance(position);
-
-        const allowance = Math.min(
-            8,
-            position.accuracy * 0.4
-        );
-
-        const adjusted = Math.max(
-            0,
-            outside - allowance
-        );
-
-        if (adjusted <= SETTINGS.boundaryGraceMeters) {
-            return 1;
-        }
-
-        if (adjusted >= SETTINGS.boundaryRejectMeters) {
-            return 0;
-        }
-
-        return 1 -
-            (
-                adjusted - SETTINGS.boundaryGraceMeters
-            ) /
-            (
-                SETTINGS.boundaryRejectMeters -
-                SETTINGS.boundaryGraceMeters
-            );
+        const outside = geometry.outsideDistance(pos);
+        const allowance = Math.min(12, (pos.accuracy || 20) * 0.4);
+        const adjusted = Math.max(0, outside - allowance);
+        if (adjusted <= SETTINGS.boundaryGraceMeters) return 1;
+        if (adjusted >= SETTINGS.boundaryRejectMeters) return 0;
+        return 1 - (adjusted - SETTINGS.boundaryGraceMeters) / (SETTINGS.boundaryRejectMeters - SETTINGS.boundaryGraceMeters);
     }
-
-    /* =======================================================
-       SIX-POINT CALIBRATION
-       ======================================================= */
 
     const POINTS = {
         frontLeft: 'Front Left',
@@ -2083,107 +1181,57 @@
 
     function calibrationCenter(samples) {
         if (!samples.length) return null;
+        const initial = { lat: median(samples.map(s => s.lat)), lng: median(samples.map(s => s.lng)) };
+        const distances = samples.map(s => distance(initial, s));
+        const cutoff = Math.max(8, median(distances) * 2.8);
+        const accepted = samples.length < 4 ? samples : samples.filter(s => distance(initial, s) <= cutoff);
 
-        const initial = {
-            lat: median(samples.map(s => s.lat)),
-            lng: median(samples.map(s => s.lng))
-        };
-
-        const distances = samples.map(
-            sample => distance(initial, sample)
-        );
-
-        const cutoff = Math.max(
-            5,
-            median(distances) * 2.8
-        );
-
-        const accepted = samples.length < 4
-            ? samples
-            : samples.filter(
-                sample => distance(initial, sample) <= cutoff
-            );
-
-        let total = 0;
-        let lat = 0;
-        let lng = 0;
-
-        for (const sample of accepted) {
-            const accuracy = Math.max(
-                3,
-                sample.accuracy || 25
-            );
-
-            const weight = 1 / (accuracy * accuracy);
-
-            total += weight;
-
-            lat += sample.lat * weight;
-            lng += sample.lng * weight;
+        let total = 0, lat = 0, lng = 0;
+        for (const s of accepted) {
+            const acc = Math.max(3, s.accuracy || 30);
+            const w = 1 / (acc * acc);
+            total += w;
+            lat += s.lat * w;
+            lng += s.lng * w;
         }
-
         if (!total) return null;
-
-        const center = {
-            lat: lat / total,
-            lng: lng / total,
-
-            accuracy: median(
-                accepted.map(sample => sample.accuracy)
-            ),
-
-            samples: accepted.length
-        };
-
-        center.spread = median(
-            accepted.map(sample => distance(center, sample))
-        );
-
+        const center = { lat: lat / total, lng: lng / total, accuracy: median(accepted.map(s => s.accuracy)), samples: accepted.length };
+        center.spread = median(accepted.map(s => distance(center, s)));
         return center;
     }
 
     function beginCalibration(key, replace = false) {
         if (!session?.active) {
-            toast('Start Shopping before calibrating.');
+            toast('Tap Start Shopping before calibrating.');
             return;
         }
-
         if (calibrationJob) return;
 
         calibrationJob = {
-            key,
-            replace,
-            storeId,
+            key, replace, storeId,
             startedAt: Date.now(),
             samples: [],
             timestamps: new Set(),
             timer: null
         };
 
+        // Immediately seed with a recent usable position if stationary GPS throttles updates
+        if (latestPosition && Date.now() - latestPosition.timestamp < 10000 && latestPosition.accuracy <= SETTINGS.calibrationMaxAccuracy) {
+            calibrationJob.samples.push({ ...latestPosition });
+            calibrationJob.timestamps.add(latestPosition.timestamp);
+        }
+
         $('calibration-detail').replaceChildren();
-
         $('calibration-live').classList.remove('hidden');
-
-        $('calibration-live-title').textContent =
-            '📍 Calibrating ' + POINTS[key];
+        $('calibration-live-title').textContent = '📍 Calibrating ' + POINTS[key];
 
         calibrationJob.timer = setInterval(() => {
             const job = calibrationJob;
-
             if (!job) return;
-
             const elapsed = Date.now() - job.startedAt;
-
             updateCalibrationProgress();
-
-            if (
-                (
-                    elapsed >= SETTINGS.calibrationMinDuration &&
-                    job.samples.length >=
-                        SETTINGS.calibrationTargetSamples
-                ) ||
-                elapsed >= SETTINGS.calibrationMaxDuration
-            ) {
+            if ((elapsed >= SETTINGS.calibrationMinDuration && job.samples.length >= SETTINGS.calibrationTargetSamples) ||
+                elapsed >= SETTINGS.calibrationMaxDuration) {
                 finishCalibration();
             }
         }, 250);
@@ -2192,121 +1240,56 @@
         renderCalibration();
     }
 
-    function captureCalibrationReading(position) {
+    function captureCalibrationReading(pos) {
         const job = calibrationJob;
-
         if (!job || job.storeId !== storeId) return;
-
-        if (position.timestamp < job.startedAt) return;
-
-        if (
-            position.accuracy >
-            SETTINGS.calibrationMaxAccuracy
-        ) return;
-
-        if (job.timestamps.has(position.timestamp)) return;
-
-        job.timestamps.add(position.timestamp);
-
-        job.samples.push({ ...position });
-
+        if (pos.accuracy > SETTINGS.calibrationMaxAccuracy) return;
+        if (job.timestamps.has(pos.timestamp)) return;
+        job.timestamps.add(pos.timestamp);
+        job.samples.push({ ...pos });
         updateCalibrationProgress();
     }
 
     function updateCalibrationProgress() {
         const job = calibrationJob;
-
         if (!job) return;
-
         const elapsed = Date.now() - job.startedAt;
-
-        const sampleFraction =
-            job.samples.length /
-            SETTINGS.calibrationTargetSamples;
-
-        const durationFraction =
-            elapsed / SETTINGS.calibrationMinDuration;
-
-        const timeoutFraction =
-            elapsed / SETTINGS.calibrationMaxDuration;
-
         const progress = clamp(
             Math.max(
-                Math.min(sampleFraction, durationFraction),
-                timeoutFraction
-            ),
-            0,
-            1
+                Math.min(job.samples.length / SETTINGS.calibrationTargetSamples, elapsed / SETTINGS.calibrationMinDuration),
+                elapsed / SETTINGS.calibrationMaxDuration
+            ), 0, 1
         );
-
-        $('calibration-live-progress').style.width =
-            progress * 100 + '%';
-
-        const remaining = Math.max(
-            0,
-            Math.ceil(
-                (
-                    SETTINGS.calibrationMaxDuration - elapsed
-                ) / 1000
-            )
-        );
-
-        const accuracy = job.samples.length
-            ? ' · ±' + median(
-                job.samples.map(s => s.accuracy)
-            ).toFixed(1) + 'm'
-            : '';
-
+        $('calibration-live-progress').style.width = (progress * 100) + '%';
+        const remaining = Math.max(0, Math.ceil((SETTINGS.calibrationMaxDuration - elapsed) / 1000));
+        const acc = job.samples.length ? ' · ±' + median(job.samples.map(s => s.accuracy)).toFixed(0) + 'm' : '';
         $('calibration-live-status').textContent =
-            job.samples.length +
-            ' fresh readings' +
-            accuracy +
-            ' · Up to ' + remaining +
-            ' seconds remaining. Please stay nearby.';
+            `${job.samples.length} readings${acc} · Up to ${remaining}s left. Stay nearby.`;
     }
 
     function cancelCalibration() {
         if (!calibrationJob) return;
-
         clearInterval(calibrationJob.timer);
-
         calibrationJob = null;
-
         $('calibration-live').classList.add('hidden');
-
         renderCalibration();
     }
 
     async function finishCalibration() {
         if (!calibrationJob) return;
-
         const job = calibrationJob;
-
         cancelCalibration();
-
         if (job.storeId !== storeId) return;
 
         if (!job.samples.length) {
-            toast('No usable GPS readings. Please try again.');
+            toast('No indoor GPS fix yet. Try again near an aisle end or exterior wall.');
             return;
         }
 
-        if (
-            job.samples.length <
-            SETTINGS.calibrationMinimumSamples
-        ) {
-            if (!confirm(
-                'Only ' + job.samples.length +
-                ' GPS readings were collected. ' +
-                'Save a preliminary calibration?'
-            )) return;
-        }
-
         const estimate = calibrationCenter(job.samples);
-
         if (!estimate) return;
 
-        const observation = {
+        const obs = {
             id: uid(),
             lat: estimate.lat,
             lng: estimate.lng,
@@ -2316,471 +1299,215 @@
             recordedAt: Date.now()
         };
 
-        const success = await updateStore(store => {
-            const calibration = {
-                ...(store.calibration || {})
-            };
-
-            const existing = calibration[job.key];
-
-            const history = job.replace
-                ? []
-                : [...(existing?.history || [])];
-
-            if (!history.some(entry => entry.id === observation.id)) {
-                history.push(observation);
-            }
-
-            const retained = history.slice(
-                -SETTINGS.calibrationHistoryLimit
-            );
-
+        await updateStore(store => {
+            const calibration = { ...(store.calibration || {}) };
+            const history = job.replace ? [] : [...(calibration[job.key]?.history || [])];
+            if (!history.some(e => e.id === obs.id)) history.push(obs);
+            const retained = history.slice(-SETTINGS.calibrationHistoryLimit);
             const combined = calibrationCenter(retained);
-
             calibration[job.key] = {
                 lat: combined.lat,
                 lng: combined.lng,
                 accuracy: combined.accuracy,
                 spread: combined.spread,
                 history: retained,
-                updatedAt: observation.recordedAt
+                updatedAt: obs.recordedAt
             };
-
-            return {
-                ...store,
-                calibration
-            };
+            return { ...store, calibration };
         });
 
-        if (success) {
-            resetMap();
-            drawMap();
-
-            showCalibrationPoint(job.key);
-
-            toast(POINTS[job.key] + ' calibrated.');
-        }
+        resetMap();
+        drawMap();
+        showCalibrationPoint(job.key);
+        toast(POINTS[job.key] + ' calibrated.');
     }
 
     function showCalibrationPoint(key) {
         if (calibrationJob) return;
-
         const point = currentStore().calibration?.[key];
-
         if (!point) {
             beginCalibration(key);
             return;
         }
 
         const container = $('calibration-detail');
-
         container.replaceChildren();
-
         const detail = el('div', 'detail-box');
-
         const history = point.history || [];
-
-        const readings = history.reduce(
-            (sum, record) => sum + record.sampleCount,
-            0
-        );
+        const readings = history.reduce((sum, r) => sum + (r.sampleCount || 1), 0);
 
         detail.append(
             el('strong', '', POINTS[key]),
-
-            el(
-                'div',
-                '',
-                history.length + ' calibration sessions'
-            ),
-
-            el('div', '', readings + ' accepted readings'),
-
-            el(
-                'div',
-                'muted',
-                'Typical reported accuracy: ±' +
-                Math.round(point.accuracy) + 'm'
-            )
+            el('div', '', `${history.length} calibration session(s) · ${readings} readings`),
+            el('div', 'muted', `Typical GPS accuracy: ±${Math.round(point.accuracy || 0)}m`),
+            btn('Refine Location', () => beginCalibration(key), 'btn primary full'),
+            btn('Replace Location', () => {
+                if (confirm('Replace previous readings for this point?')) beginCalibration(key, true);
+            }, 'btn secondary full'),
+            btn('Remove Point', async () => {
+                if (!confirm('Remove this calibration point?')) return;
+                await updateStore(store => {
+                    const calibration = { ...(store.calibration || {}) };
+                    delete calibration[key];
+                    return { ...store, calibration };
+                });
+                container.replaceChildren();
+                resetMap();
+                drawMap();
+            }, 'btn danger full')
         );
-
-        detail.appendChild(
-            btn(
-                'Refine Location',
-                () => beginCalibration(key),
-                'btn primary full'
-            )
-        );
-
-        detail.appendChild(
-            btn(
-                'Replace Location',
-                () => {
-                    if (confirm(
-                        'Replace previous readings for this point?'
-                    )) {
-                        beginCalibration(key, true);
-                    }
-                },
-                'btn secondary full'
-            )
-        );
-
-        detail.appendChild(
-            btn(
-                'Remove Point',
-                async () => {
-                    if (!confirm('Remove this calibration point?')) {
-                        return;
-                    }
-
-                    await updateStore(store => {
-                        const calibration = {
-                            ...(store.calibration || {})
-                        };
-
-                        delete calibration[key];
-
-                        return {
-                            ...store,
-                            calibration
-                        };
-                    });
-
-                    container.replaceChildren();
-
-                    resetMap();
-                    drawMap();
-                },
-                'btn danger full'
-            )
-        );
-
         container.appendChild(detail);
     }
 
     function renderCalibration() {
-        const calibration = currentStore().calibration || {};
-
-        const count = Object.keys(POINTS).filter(
-            key => Boolean(calibration[key])
-        ).length;
-
-        $('calibration-progress').style.width =
-            count / 6 * 100 + '%';
-
-        $('calibration-count').textContent =
-            count + ' of 6 calibration points recorded';
+        const cal = currentStore().calibration || {};
+        const count = Object.keys(POINTS).filter(k => Boolean(cal[k])).length;
+        $('calibration-progress').style.width = (count / 6 * 100) + '%';
+        $('calibration-count').textContent = `${count} of 6 calibration points recorded`;
 
         document.querySelectorAll('.cal-point').forEach(button => {
             const key = button.dataset.point;
-
-            const point = calibration[key];
-
-            const samples = (point?.history || []).reduce(
-                (sum, entry) => sum + entry.sampleCount,
-                0
-            );
-
-            const preliminary = Boolean(
-                point &&
-                samples < SETTINGS.calibrationMinimumSamples
-            );
-
-            button.textContent =
-                (!point ? '○ ' : preliminary ? '⚠ ' : '✓ ') +
-                POINTS[key];
-
+            const point = cal[key];
+            const samples = (point?.history || []).reduce((s, e) => s + (e.sampleCount || 1), 0);
+            const prelim = Boolean(point && samples < 3);
+            button.textContent = (!point ? '○ ' : prelim ? '⚠ ' : '✓ ') + POINTS[key];
             button.classList.toggle('recorded', Boolean(point));
-            button.classList.toggle('preliminary', preliminary);
-
+            button.classList.toggle('preliminary', prelim);
             button.disabled = Boolean(calibrationJob);
         });
 
-        $('reset-calibration').disabled =
-            Boolean(calibrationJob);
-
-        const dimensions = $('store-dimensions');
-
+        $('reset-calibration').disabled = Boolean(calibrationJob);
+        const dim = $('store-dimensions');
         const status = $('calibration-status');
-
         status.className = 'muted';
 
         if (!geometry) {
-            dimensions.textContent = 'Awaiting four corners';
-
-            status.textContent =
-                'North-up map until all four corners are recorded.';
-
+            dim.textContent = 'Awaiting four corners';
+            status.textContent = 'North-up map until all four corners are recorded.';
         } else if (!geometry.valid) {
-            dimensions.textContent = 'Check calibration';
-
-            status.textContent =
-                '⚠ Corner measurements appear inconsistent. ' +
-                'Check orientation or refine the points.';
-
+            dim.textContent = 'Check calibration';
+            status.textContent = '⚠ Corner points look inconsistent. Refine or verify orientation.';
             status.classList.add('error');
-
         } else {
-            dimensions.textContent =
-                Math.round(geometry.width) + 'm × ' +
-                Math.round(geometry.depth) + 'm';
-
-            status.textContent =
-                '✓ Approximate boundaries established. ' +
-                'Back of store faces upward.';
-
+            dim.textContent = `${Math.round(geometry.width)}m × ${Math.round(geometry.depth)}m`;
+            status.textContent = '✓ Store boundaries calibrated. Back of store faces upward.';
             status.classList.add('good');
         }
     }
 
-    document.querySelectorAll('.cal-point').forEach(button => {
-        button.onclick = () => {
-            showCalibrationPoint(button.dataset.point);
-        };
+    document.querySelectorAll('.cal-point').forEach(b => {
+        b.onclick = () => showCalibrationPoint(b.dataset.point);
     });
-
     $('cancel-calibration').onclick = cancelCalibration;
-
     $('reset-calibration').onclick = async () => {
-        if (!confirm(
-            'Reset all six calibration points? ' +
-            'Historical shopping and product observations ' +
-            'will be preserved.'
-        )) return;
-
-        await updateStore(store => ({
-            ...store,
-            calibration: {}
-        }));
-
+        if (!confirm('Reset all six calibration points? Historical product observations will be kept.')) return;
+        await updateStore(store => ({ ...store, calibration: {} }));
         $('calibration-detail').replaceChildren();
-
         resetMap();
         drawMap();
     };
 
     /* =======================================================
-       LOCATION LEARNING
+       LOCATION & SEQUENCE LEARNING MODEL
        ======================================================= */
 
     function estimateLocation(samples) {
         const usable = samples
-            .filter(sample =>
-                sample.location &&
-                sample.location.accuracy <= SETTINGS.maxAccuracy &&
-                boundaryWeight(sample.location) > 0
-            )
+            .filter(s => s.location && s.location.accuracy <= SETTINGS.maxAccuracy && boundaryWeight(s.location) > 0)
             .sort((a, b) => b.checkedAt - a.checkedAt)
             .slice(0, SETTINGS.maxLocationSamples);
 
         if (!usable.length) return null;
 
-        const center = {
-            lat: median(usable.map(s => s.location.lat)),
-            lng: median(usable.map(s => s.location.lng))
-        };
+        const center = { lat: median(usable.map(s => s.location.lat)), lng: median(usable.map(s => s.location.lng)) };
+        const distances = usable.map(s => distance(center, s.location));
+        const cutoff = Math.max(SETTINGS.outlierMeters, median(distances) * 2.5);
+        const accepted = usable.length < 4 ? usable : usable.filter(s => distance(center, s.location) <= cutoff);
 
-        const distances = usable.map(
-            sample => distance(center, sample.location)
-        );
-
-        const typicalSpread = median(distances);
-
-        const cutoff = Math.max(
-            SETTINGS.outlierMeters,
-            typicalSpread * 2.5
-        );
-
-        const accepted = usable.length < 4
-            ? usable
-            : usable.filter(
-                sample => distance(
-                    center,
-                    sample.location
-                ) <= cutoff
-            );
-
-        let totalWeight = 0;
-        let lat = 0;
-        let lng = 0;
-
-        for (const sample of accepted) {
-            const accuracy = Math.max(
-                3,
-                sample.location.accuracy
-            );
-
-            const weight =
-                recency(sample.checkedAt) *
-                boundaryWeight(sample.location) /
-                (accuracy * accuracy);
-
-            totalWeight += weight;
-
-            lat += sample.location.lat * weight;
-            lng += sample.location.lng * weight;
+        let totalW = 0, lat = 0, lng = 0;
+        for (const s of accepted) {
+            const acc = Math.max(3, s.location.accuracy);
+            const w = recency(s.checkedAt) * boundaryWeight(s.location) / (acc * acc);
+            totalW += w;
+            lat += s.location.lat * w;
+            lng += s.location.lng * w;
         }
+        if (!totalW) return null;
 
-        if (!totalWeight) return null;
-
-        const estimate = {
-            lat: lat / totalWeight,
-            lng: lng / totalWeight
-        };
-
-        const spread = median(
-            accepted.map(
-                sample => distance(estimate, sample.location)
-            )
-        );
-
-        const accuracy = median(
-            accepted.map(sample => sample.location.accuracy)
-        );
-
-        const trips = new Set(
-            accepted.map(sample => sample.tripId)
-        ).size;
+        const est = { lat: lat / totalW, lng: lng / totalW };
+        const spread = median(accepted.map(s => distance(est, s.location)));
+        const accuracy = median(accepted.map(s => s.location.accuracy));
+        const trips = new Set(accepted.map(s => s.tripId)).size;
 
         let confidence = 'Low';
+        if (trips >= 5 && spread <= 10 && accuracy <= 15) confidence = 'High';
+        else if (trips >= 2 && spread <= 20 && accuracy <= 30) confidence = 'Moderate';
 
-        if (trips >= 5 && spread <= 8 && accuracy <= 10) {
-            confidence = 'High';
-
-        } else if (
-            trips >= 2 &&
-            spread <= 16 &&
-            accuracy <= 20
-        ) {
-            confidence = 'Moderate';
-        }
-
-        return {
-            ...estimate,
-            spread,
-            accuracy,
-            confidence,
-            count: accepted.length,
-            rejected: usable.length - accepted.length,
-            samples: accepted
-        };
+        return { ...est, spread, accuracy, confidence, count: accepted.length, samples: accepted };
     }
 
     function buildModel() {
         model = new Map();
-
         geometry = getStoreGeometry();
-
         storeTrips = learnedTrips
-            .filter(trip => trip.storeId === storeId)
+            .filter(t => t.storeId === storeId)
             .sort((a, b) => b.finishedAt - a.finishedAt)
             .slice(0, SETTINGS.learningTripLimit);
 
-        function productFor(event) {
-            if (!model.has(event.key)) {
-                model.set(event.key, {
-                    key: event.key,
-                    name: event.name,
-                    category: event.category,
-
+        function productFor(ev) {
+            if (!model.has(ev.key)) {
+                model.set(ev.key, {
+                    key: ev.key,
+                    name: ev.name,
+                    category: ev.category,
                     samples: [],
                     associations: new Map(),
                     trips: new Set(),
-
                     progressTotal: 0,
                     progressWeight: 0,
-
                     lastPurchased: 0,
-
                     location: null,
                     progress: null
                 });
             }
-
-            return model.get(event.key);
+            return model.get(ev.key);
         }
 
         function associate(product, key, score) {
-            const previous = product.associations.get(key) || 0;
-
-            product.associations.set(key, previous + score);
+            product.associations.set(key, (product.associations.get(key) || 0) + score);
         }
 
         for (const trip of storeTrips) {
-            const events = [...trip.events].sort(
-                (a, b) => a.checkedAt - b.checkedAt
-            );
-
-            const weight = recency(trip.finishedAt);
+            const events = [...(trip.events || [])].sort((a, b) => a.checkedAt - b.checkedAt);
+            const w = recency(trip.finishedAt);
 
             for (let i = 0; i < events.length; i++) {
-                const event = events[i];
-
-                const product = productFor(event);
-
+                const ev = events[i];
+                const product = productFor(ev);
                 product.trips.add(trip.id);
-
-                product.lastPurchased = Math.max(
-                    product.lastPurchased,
-                    event.checkedAt
-                );
-
-                product.samples.push({
-                    ...event,
-                    tripId: trip.id
-                });
+                product.lastPurchased = Math.max(product.lastPurchased, ev.checkedAt);
+                product.samples.push({ ...ev, tripId: trip.id });
 
                 if (events.length >= 3) {
-                    const progress = i / (events.length - 1);
-
-                    product.progressTotal += progress * weight;
-                    product.progressWeight += weight;
+                    product.progressTotal += (i / (events.length - 1)) * w;
+                    product.progressWeight += w;
                 }
 
-                for (
-                    let j = i + 1;
-                    j < events.length &&
-                    j <= i + SETTINGS.relationshipSteps;
-                    j++
-                ) {
+                for (let j = i + 1; j < events.length && j <= i + SETTINGS.relationshipSteps; j++) {
                     const other = events[j];
-
-                    if (event.key === other.key) continue;
-
-                    const seconds =
-                        (other.checkedAt - event.checkedAt) /
-                        1000;
-
-                    if (seconds > SETTINGS.relationshipSeconds) {
-                        break;
-                    }
-
-                    const rapidTapPenalty =
-                        seconds < 2 ? 0.25 : 1;
-
-                    const score =
-                        weight *
-                        Math.exp(-seconds / 35) *
-                        rapidTapPenalty /
-                        (j - i);
-
-                    const otherProduct = productFor(other);
-
+                    if (ev.key === other.key) continue;
+                    const secs = (other.checkedAt - ev.checkedAt) / 1000;
+                    if (secs > SETTINGS.relationshipSeconds) break;
+                    const score = w * Math.exp(-secs / 35) * (secs < 2 ? 0.25 : 1) / (j - i);
                     associate(product, other.key, score);
-                    associate(otherProduct, event.key, score);
+                    associate(productFor(other), ev.key, score);
                 }
             }
         }
 
         for (const product of model.values()) {
-            product.location = estimateLocation(
-                product.samples
-            );
-
-            product.progress = product.progressWeight
-                ? product.progressTotal / product.progressWeight
-                : null;
+            product.location = estimateLocation(product.samples);
+            product.progress = product.progressWeight ? product.progressTotal / product.progressWeight : null;
         }
     }
 
@@ -2791,13 +1518,9 @@
 
     function relatedProducts(product) {
         if (!product) return [];
-
         return [...product.associations.entries()]
-            .map(([key, score]) => ({
-                product: model.get(key),
-                score
-            }))
-            .filter(entry => entry.product)
+            .map(([key, score]) => ({ product: model.get(key), score }))
+            .filter(e => e.product)
             .sort((a, b) => b.score - a.score);
     }
 
@@ -2805,128 +1528,46 @@
        SMART ROUTE
        ======================================================= */
 
-    function directionProgress(location) {
-        const direction = currentStore().direction;
-
-        if (
-            !location ||
-            !geometry?.valid ||
-            direction === 'auto'
-        ) {
-            return null;
-        }
-
-        const point = geometry.local(location);
-
-        const normalizedX =
-            point.x / Math.max(geometry.width / 2, 1);
-
-        const normalizedY =
-            point.y / Math.max(geometry.depth / 2, 1);
-
-        const entrance = currentStore().calibration?.entrance;
-
-        const start = entrance
-            ? geometry.local(entrance)
-            : {
-                x: -geometry.width / 2,
-                y: -geometry.depth / 2
-            };
-
-        const startAngle = Math.atan2(
-            start.y / (geometry.depth / 2),
-            start.x / (geometry.width / 2)
-        );
-
-        const targetAngle = Math.atan2(
-            normalizedY,
-            normalizedX
-        );
-
+    function directionProgress(loc) {
+        const dir = currentStore().direction;
+        if (!loc || !geometry?.valid || dir === 'auto') return null;
+        const p = geometry.local(loc);
+        const ent = currentStore().calibration?.entrance;
+        const start = ent ? geometry.local(ent) : { x: -geometry.width / 2, y: -geometry.depth / 2 };
+        const startA = Math.atan2(start.y / (geometry.depth / 2), start.x / (geometry.width / 2));
+        const targetA = Math.atan2(p.y / Math.max(geometry.depth / 2, 1), p.x / Math.max(geometry.width / 2, 1));
         const circle = Math.PI * 2;
-
-        const difference =
-            direction === 'counterclockwise'
-                ? targetAngle - startAngle
-                : startAngle - targetAngle;
-
-        return (
-            (difference % circle + circle) % circle
-        ) / circle;
+        const diff = dir === 'counterclockwise' ? targetA - startA : startA - targetA;
+        return ((diff % circle + circle) % circle) / circle;
     }
 
     function predictedProgress(item) {
         const product = model.get(normalize(item.name));
+        const dir = directionProgress(product?.location);
+        if (product?.progress != null) return dir !== null ? product.progress * 0.85 + dir * 0.15 : product.progress;
+        if (dir !== null) return dir;
 
-        const direction = directionProgress(product?.location);
-
-        if (product?.progress != null) {
-            if (direction !== null) {
-                return product.progress * 0.85 +
-                    direction * 0.15;
-            }
-
-            return product.progress;
-        }
-
-        if (direction !== null) return direction;
-
-        const category = categoryFor(item.name).label;
-
-        const similar = [...model.values()].filter(product =>
-            category !== 'Other' &&
-            product.category === category &&
-            product.progress !== null
-        );
-
-        if (similar.length) {
-            return median(similar.map(p => p.progress));
-        }
-
+        const cat = categoryFor(item.name).label;
+        const similar = [...model.values()].filter(p => cat !== 'Other' && p.category === cat && p.progress !== null);
+        if (similar.length) return median(similar.map(p => p.progress));
         return 1.1;
     }
 
     function smartRoute() {
-        const active = state.items.filter(
-            item => !item.completed
-        );
-
+        const active = state.items.filter(i => !i.completed);
         const lastEvent = session?.events.at(-1);
-
-        const lastProduct = lastEvent
-            ? model.get(lastEvent.key)
-            : null;
-
-        const position = usablePosition();
+        const lastProduct = lastEvent ? model.get(lastEvent.key) : null;
+        const pos = usablePosition();
 
         return active.map(item => {
             const key = normalize(item.name);
-
             const product = model.get(key);
-
-            const nearbyDistance = distance(
-                position,
-                product?.location
-            );
-
+            const nearbyDistance = distance(pos, product?.location);
             let score = predictedProgress(item);
-
-            if (nearbyDistance < SETTINGS.nearbyMeters) {
-                score -= 1.5;
-            }
-
-            const relationship =
-                lastProduct?.associations.get(key) || 0;
-
-            score -= Math.min(0.65, relationship * 0.18);
-
-            return {
-                item,
-                product,
-                score,
-                nearbyDistance
-            };
-
+            if (nearbyDistance < SETTINGS.nearbyMeters) score -= 1.5;
+            const rel = lastProduct?.associations.get(key) || 0;
+            score -= Math.min(0.65, rel * 0.18);
+            return { item, product, score, nearbyDistance };
         }).sort((a, b) => a.score - b.score);
     }
 
@@ -2936,79 +1577,37 @@
 
     function productRow(item, options = {}) {
         const row = el('div', 'product-row');
-
         if (item.completed) row.classList.add('completed');
 
-        if (options.number != null) {
-            row.appendChild(
-                el('span', 'route-number', options.number)
-            );
-        }
+        if (options.number != null) row.appendChild(el('span', 'route-number', String(options.number)));
 
         const checkbox = el('input');
-
         checkbox.type = 'checkbox';
         checkbox.checked = item.completed;
-
-        checkbox.setAttribute(
-            'aria-label',
-            'Check off ' + item.name
-        );
-
+        checkbox.setAttribute('aria-label', 'Check off ' + item.name);
         checkbox.onchange = () => toggleComplete(item.id);
-
         row.appendChild(checkbox);
 
         const info = el('div', 'product-info');
-
         const name = el('div', 'product-name', item.name);
-
         name.onclick = () => editItem(item);
-
         info.appendChild(name);
-
-        if (options.note) {
-            info.appendChild(el('small', '', options.note));
-        }
-
+        if (options.note) info.appendChild(el('small', '', options.note));
         row.appendChild(info);
 
-        if (
-            options.find &&
-            model.has(normalize(item.name))
-        ) {
-            row.appendChild(
-                btn(
-                    'Find',
-                    () => {
-                        switchView('map');
-                        selectProduct(normalize(item.name));
-                    },
-                    'small-button find'
-                )
-            );
+        if (options.find && model.has(normalize(item.name))) {
+            row.appendChild(btn('Find', () => {
+                mapMode = 'all';
+                save(PREFIX + 'mapMode', mapMode);
+                switchView('map');
+                selectProduct(normalize(item.name));
+            }, 'small-button find'));
         }
 
         if (options.edit !== false) {
-            row.appendChild(
-                btn(
-                    'Move',
-                    () => showCategoryPicker(item),
-                    'small-button'
-                )
-            );
-
-            const remove = btn(
-                '✕',
-                () => deleteItem(item.id),
-                'delete-button'
-            );
-
-            remove.setAttribute(
-                'aria-label',
-                'Delete ' + item.name
-            );
-
+            row.appendChild(btn('Move', () => showCategoryPicker(item), 'small-button'));
+            const remove = btn('✕', () => deleteItem(item.id), 'delete-button');
+            remove.setAttribute('aria-label', 'Delete ' + item.name);
             row.appendChild(remove);
         }
 
@@ -3017,182 +1616,84 @@
 
     function renderList() {
         const container = $('list-view');
-
-        if (sortable) {
-            sortable.destroy();
-            sortable = null;
-        }
-
+        if (sortable) { sortable.destroy(); sortable = null; }
         container.replaceChildren();
 
         if (!state.items.length) {
-            container.appendChild(
-                el(
-                    'div',
-                    'empty-state',
-                    'Your grocery list is empty. Start adding items!'
-                )
-            );
-
+            container.appendChild(el('div', 'empty-state', 'Your grocery list is empty. Start adding items!'));
             return;
         }
 
         if (listMode === 'route') {
             const panel = el('div', 'panel');
-
-            panel.appendChild(
-                el('div', 'subtitle', '🛒 Smart Route')
-            );
+            const header = el('div', 'route-header');
+            header.appendChild(el('div', 'subtitle', '🛒 Smart Route'));
+            if (session?.active) {
+                header.appendChild(btn('↻ Refresh Order', () => renderList(), 'small-button'));
+            }
+            panel.appendChild(header);
 
             if (!storeTrips.length) {
-                panel.appendChild(
-                    el(
-                        'div',
-                        'muted',
-                        'Complete a shopping session to begin ' +
-                        'learning your usual route.'
-                    )
-                );
+                panel.appendChild(el('div', 'muted', 'Start Shopping and complete a trip to learn your usual route (works even without GPS).'));
             }
 
-            smartRoute().forEach((entry, index) => {
+            smartRoute().forEach((entry, idx) => {
                 let note = 'Still learning';
-
-                if (
-                    entry.nearbyDistance <
-                    SETTINGS.nearbyMeters
-                ) {
-                    note = '📍 Possibly nearby';
-
-                } else if (entry.product?.progress != null) {
-                    note =
-                        'Usually around ' +
-                        Math.round(entry.product.progress * 100) +
-                        '% through your trip';
-                }
-
-                panel.appendChild(
-                    productRow(entry.item, {
-                        number: index + 1,
-                        note,
-                        find: true,
-                        edit: false
-                    })
-                );
+                if (entry.nearbyDistance < SETTINGS.nearbyMeters) note = '📍 Possibly nearby';
+                else if (entry.product?.progress != null) note = `Usually ~${Math.round(entry.product.progress * 100)}% through your trip`;
+                panel.appendChild(productRow(entry.item, { number: idx + 1, note, find: true, edit: false }));
             });
 
-            const completed = state.items.filter(
-                item => item.completed
-            );
-
+            const completed = state.items.filter(i => i.completed);
             if (completed.length) {
-                panel.appendChild(
-                    el('div', 'subtitle', 'In your cart')
-                );
-
-                completed.forEach(item => {
-                    panel.appendChild(
-                        productRow(item, { edit: false })
-                    );
-                });
+                panel.appendChild(el('div', 'subtitle', 'In your cart'));
+                completed.forEach(item => panel.appendChild(productRow(item, { edit: false })));
             }
-
             container.appendChild(panel);
-
             return;
         }
 
         const grouped = new Map();
-
         for (const item of state.items) {
-            const category = categoryFor(item.name);
-
-            if (!grouped.has(category.label)) {
-                grouped.set(category.label, {
-                    category,
-                    items: []
-                });
-            }
-
-            grouped.get(category.label).items.push(item);
+            const cat = categoryFor(item.name);
+            if (!grouped.has(cat.label)) grouped.set(cat.label, { category: cat, items: [] });
+            grouped.get(cat.label).items.push(item);
         }
 
-        const defaultOrder = [
-            ...CATEGORIES.map(category => category.label),
-            'Other'
-        ];
-
-        const order = [
-            ...state.categoryOrder,
-            ...defaultOrder.filter(
-                category => !state.categoryOrder.includes(category)
-            )
-        ];
-
+        const defaultOrder = [...CATEGORIES.map(c => c.label), 'Other'];
+        const order = [...state.categoryOrder, ...defaultOrder.filter(l => !state.categoryOrder.includes(l))];
         const grid = el('div', 'section-grid');
 
         for (const label of order) {
             if (!grouped.has(label)) continue;
-
             const group = grouped.get(label);
-
             const card = el('div', 'section-card');
-
             card.dataset.category = label;
-
             card.style.borderTopColor = group.category.color;
-
-            card.classList.toggle(
-                'collapsed',
-                collapsed.has(label)
-            );
+            card.classList.toggle('collapsed', collapsed.has(label));
 
             const header = el('div', 'section-card-header');
-
             const handle = el('span', 'drag-handle', '⠿');
-
-            handle.onclick = event => event.stopPropagation();
+            handle.onclick = e => e.stopPropagation();
 
             const title = el('h3', 'section-card-title', label);
+            title.style.color = group.category.color;
 
-            const activeCount = group.items.filter(
-                item => !item.completed
-            ).length;
-
-            const count = el(
-                'span',
-                'section-card-count',
-                activeCount + ' item' +
-                (activeCount === 1 ? '' : 's')
-            );
-
+            const activeCount = group.items.filter(i => !i.completed).length;
+            const count = el('span', 'section-card-count', `${activeCount} item${activeCount === 1 ? '' : 's'}`);
             const arrow = el('span', 'collapse-arrow', '▼');
 
             header.append(handle, title, count, arrow);
-
             header.onclick = () => {
-                const isCollapsed =
-                    card.classList.toggle('collapsed');
-
-                if (isCollapsed) {
-                    collapsed.add(label);
-                } else {
-                    collapsed.delete(label);
-                }
-
+                const isCollapsed = card.classList.toggle('collapsed');
+                if (isCollapsed) collapsed.add(label); else collapsed.delete(label);
                 save('collapsedCategories', [...collapsed]);
             };
 
-            card.appendChild(header);
-
             const contents = el('div', 'card-items');
+            for (const item of group.items) contents.appendChild(productRow(item));
 
-            for (const item of group.items) {
-                contents.appendChild(productRow(item));
-            }
-
-            card.appendChild(contents);
-
+            card.append(header, contents);
             grid.appendChild(card);
         }
 
@@ -3202,54 +1703,130 @@
             sortable = new Sortable(grid, {
                 handle: '.drag-handle',
                 animation: 150,
-
                 onEnd() {
-                    const visible = Array.from(
-                        grid.children
-                    ).map(card => card.dataset.category);
-
-                    mutate(previous => ({
-                        ...previous,
-
-                        categoryOrder: [
-                            ...visible,
-
-                            ...previous.categoryOrder.filter(
-                                label => !visible.includes(label)
-                            )
-                        ]
-                    }));
+                    const visible = Array.from(grid.children).map(c => c.dataset.category);
+                    queueOp({ type: 'reorder', visible });
                 }
             });
         }
     }
 
     /* =======================================================
-       MAP PROJECTION
+       CLASSIC v1 8x4 STORE GRID MAP
+       ======================================================= */
+
+    function renderGridMap() {
+        const wrap = $('grid-map-wrap');
+        wrap.replaceChildren();
+
+        const scrollWrap = el('div', 'map-scroll');
+        const grid = el('div', 'store-grid-map');
+
+        const zoneAt = {};
+        CATEGORIES.forEach(z => z.cols.forEach(c => z.rows.forEach(r => { zoneAt[`${c}-${r}`] = z; })));
+
+        const itemsByZone = {};
+        for (const item of state.items) {
+            const cat = categoryFor(item.name);
+            if (!itemsByZone[cat.id]) itemsByZone[cat.id] = [];
+            itemsByZone[cat.id].push(item);
+        }
+
+        for (let r = 1; r <= 4; r++) {
+            for (let ci = 0; ci < 8; ci++) {
+                const col = String.fromCharCode(65 + ci);
+                const zone = zoneAt[`${col}-${r}`];
+                const cell = el('div', 'map-cell');
+
+                if (zone) {
+                    const isFirst = col === zone.cols[0] && r === zone.rows[0];
+                    cell.classList.add('map-cell-zone');
+                    cell.style.background = zone.color + '2e';
+                    cell.style.borderColor = zone.color;
+
+                    if (isFirst) {
+                        const label = el('div', 'map-cell-label', zone.label);
+                        label.style.color = zone.color;
+                        cell.appendChild(label);
+                    }
+
+                    (itemsByZone[zone.id] || []).filter(i => !i.completed).forEach(item => {
+                        cell.appendChild(el('div', 'map-item-dot', '• ' + item.name));
+                    });
+
+                    cell.onclick = () => showGridZoneOverlay(zone.id);
+                } else {
+                    cell.classList.add('map-cell-empty');
+                }
+                grid.appendChild(cell);
+            }
+        }
+
+        scrollWrap.appendChild(grid);
+        wrap.appendChild(scrollWrap);
+
+        const unplaced = (itemsByZone.other || []).filter(i => !i.completed);
+        if (unplaced.length) {
+            const box = el('div', 'map-unplaced');
+            box.appendChild(el('div', 'map-unplaced-title', 'Unplaced Items (Other) — Tap to assign a section'));
+            const chips = el('div', 'chips');
+            unplaced.forEach(item => chips.appendChild(btn(item.name, () => showCategoryPicker(item), 'chip')));
+            box.appendChild(chips);
+            wrap.appendChild(box);
+        }
+
+        if (openOverlayZoneId) showGridZoneOverlay(openOverlayZoneId);
+    }
+
+    function showGridZoneOverlay(zoneId) {
+        const zone = CATEGORIES.find(z => z.id === zoneId);
+        if (!zone) return;
+        openOverlayZoneId = zoneId;
+
+        const overlay = $('map-overlay');
+        const card = $('map-overlay-card');
+        card.replaceChildren();
+
+        const header = el('div', 'map-overlay-header');
+        const title = el('div', 'map-overlay-title', zone.label);
+        title.style.color = zone.color;
+        const closeBtn = btn('✕', closeGridOverlay, 'icon-button');
+        header.append(title, closeBtn);
+        card.appendChild(header);
+
+        const zoneItems = state.items.filter(i => categoryFor(i.name).id === zone.id);
+        if (!zoneItems.length) {
+            card.appendChild(el('div', 'empty-state', 'No items in this section yet.'));
+        } else {
+            zoneItems.forEach(item => card.appendChild(productRow(item)));
+        }
+
+        overlay.classList.add('open');
+    }
+
+    function closeGridOverlay() {
+        openOverlayZoneId = null;
+        $('map-overlay').classList.remove('open');
+    }
+
+    $('map-overlay').addEventListener('click', e => {
+        if (e.target === $('map-overlay')) closeGridOverlay();
+    });
+
+    /* =======================================================
+       GPS CANVAS MAP PROJECTION & RENDERING
        ======================================================= */
 
     function createProjection(locations) {
         if (geometry?.valid) {
-            const range = Math.max(
-                geometry.width,
-                geometry.depth
-            ) + 18;
-
+            const range = Math.max(geometry.width, geometry.depth) + 18;
             const scale = 880 / range * zoom;
-
-            function project(position) {
-                const p = geometry.local(position);
-
-                return {
-                    x: 500 + p.x * scale + panX,
-                    y: 500 - p.y * scale + panY
-                };
-            }
-
+            const project = pos => {
+                const p = geometry.local(pos);
+                return { x: 500 + p.x * scale + panX, y: 500 - p.y * scale + panY };
+            };
             return {
-                project,
-                scale,
-
+                project, scale,
                 bounds: {
                     x: 500 - geometry.width * scale / 2 + panX,
                     y: 500 - geometry.depth * scale / 2 + panY,
@@ -3259,633 +1836,278 @@
             };
         }
 
-        const anchor = {
-            lat: median(locations.map(p => p.lat)),
-            lng: median(locations.map(p => p.lng))
-        };
-
-        const points = locations.map(
-            location => offset(anchor, location)
-        );
-
-        const xs = points.map(p => p.x);
-        const ys = points.map(p => p.y);
-
-        const centerX =
-            (Math.min(...xs) + Math.max(...xs)) / 2;
-
-        const centerY =
-            (Math.min(...ys) + Math.max(...ys)) / 2;
-
-        const range = Math.max(
-            55,
-            Math.max(...xs) - Math.min(...xs) + 25,
-            Math.max(...ys) - Math.min(...ys) + 25
-        );
-
+        const anchor = { lat: median(locations.map(p => p.lat)), lng: median(locations.map(p => p.lng)) };
+        const pts = locations.map(l => offset(anchor, l));
+        const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+        const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+        const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+        const range = Math.max(55, Math.max(...xs) - Math.min(...xs) + 25, Math.max(...ys) - Math.min(...ys) + 25);
         const scale = 880 / range * zoom;
 
-        function project(position) {
-            const point = offset(anchor, position);
-
-            return {
-                x: 500 + (point.x - centerX) * scale + panX,
-                y: 500 - (point.y - centerY) * scale + panY
-            };
-        }
-
         return {
-            project,
+            project: pos => {
+                const p = offset(anchor, pos);
+                return { x: 500 + (p.x - cx) * scale + panX, y: 500 - (p.y - cy) * scale + panY };
+            },
             scale,
             bounds: null
         };
     }
 
     function themeColor(name) {
-        return getComputedStyle(
-            document.documentElement
-        ).getPropertyValue(name).trim();
+        return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
     }
 
-    function circle(x, y, radius, color) {
+    function circle(x, y, r, color) {
         ctx.beginPath();
-
-        ctx.arc(x, y, radius, 0, Math.PI * 2);
-
+        ctx.arc(x, y, r, 0, Math.PI * 2);
         ctx.fillStyle = color;
         ctx.fill();
     }
 
     function drawLabel(text, x, y, color) {
         ctx.font = '600 25px -apple-system, sans-serif';
-
         const width = ctx.measureText(text).width + 24;
-
-        const left = clamp(
-            x - width / 2,
-            5,
-            Math.max(5, 995 - width)
-        );
-
+        const left = clamp(x - width / 2, 5, Math.max(5, 995 - width));
         ctx.fillStyle = themeColor('--map-label');
-
         ctx.fillRect(left, y - 29, width, 40);
-
         ctx.textAlign = 'center';
         ctx.fillStyle = color;
-
         ctx.fillText(text, left + width / 2, y);
     }
 
     function drawHeat(x, y, radius, strength) {
-        const gradient = ctx.createRadialGradient(
-            x, y, 0, x, y, radius
-        );
-
-        gradient.addColorStop(
-            0,
-            `rgba(232,52,29,${strength})`
-        );
-
-        gradient.addColorStop(
-            0.35,
-            `rgba(255,148,0,${strength * 0.8})`
-        );
-
-        gradient.addColorStop(
-            0.70,
-            `rgba(255,220,20,${strength * 0.45})`
-        );
-
-        gradient.addColorStop(
-            1,
-            'rgba(255,220,0,0)'
-        );
-
-        ctx.fillStyle = gradient;
-
-        ctx.fillRect(
-            x - radius,
-            y - radius,
-            radius * 2,
-            radius * 2
-        );
+        const g = ctx.createRadialGradient(x, y, 0, x, y, radius);
+        g.addColorStop(0, `rgba(232,52,29,${strength})`);
+        g.addColorStop(0.35, `rgba(255,148,0,${strength * 0.8})`);
+        g.addColorStop(0.7, `rgba(255,220,20,${strength * 0.45})`);
+        g.addColorStop(1, 'rgba(255,220,0,0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(x - radius, y - radius, radius * 2, radius * 2);
     }
 
     function drawRoute(points, project, color, width, dashed) {
         if (points.length < 2) return;
-
         ctx.save();
-
         ctx.beginPath();
-
         ctx.strokeStyle = color;
         ctx.lineWidth = width;
         ctx.lineJoin = 'round';
         ctx.lineCap = 'round';
-
         if (dashed) ctx.setLineDash([15, 12]);
-
-        points.forEach((position, index) => {
-            const p = project(position);
-
-            if (!index) {
-                ctx.moveTo(p.x, p.y);
-            } else {
-                ctx.lineTo(p.x, p.y);
-            }
+        points.forEach((pos, idx) => {
+            const p = project(pos);
+            idx ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y);
         });
-
         ctx.stroke();
         ctx.restore();
     }
 
     function drawMap() {
         hitTargets = [];
-
         ctx.clearRect(0, 0, 1000, 1000);
-
         ctx.fillStyle = themeColor('--map-background');
-
         ctx.fillRect(0, 0, 1000, 1000);
 
-        const calibration = currentStore().calibration || {};
-
-        const products = [...model.values()].filter(
-            product => product.location
-        );
-
-        const pending = (session?.events || [])
-            .filter(event =>
-                event.location &&
-                boundaryWeight(event.location) > 0
-            );
-
-        const position = usablePosition();
+        const cal = currentStore().calibration || {};
+        const products = [...model.values()].filter(p => p.location);
+        const pending = (session?.events || []).filter(e => e.location && boundaryWeight(e.location) > 0);
+        const pos = usablePosition();
 
         const locations = [
-            ...products.map(product => product.location),
-            ...Object.values(calibration),
-            ...pending.map(event => event.location)
+            ...products.map(p => p.location),
+            ...Object.values(cal),
+            ...pending.map(e => e.location)
         ];
-
-        if (!locations.length && position) {
-            locations.push(position);
-        }
+        if (!locations.length && pos) locations.push(pos);
 
         if (!locations.length) {
             ctx.textAlign = 'center';
-
             ctx.fillStyle = themeColor('--primary');
-
             ctx.font = 'bold 40px -apple-system, sans-serif';
-
-            ctx.fillText('Your map starts here', 500, 430);
-
+            ctx.fillText('Your GPS map starts here', 500, 420);
             ctx.fillStyle = themeColor('--muted');
-
-            ctx.font = '28px -apple-system, sans-serif';
-
-            ctx.fillText(
-                'Start Shopping and check off items.',
-                500,
-                500
-            );
-
-            ctx.fillText(
-                'Grocery Gang will learn their locations.',
-                500,
-                550
-            );
-
+            ctx.font = '27px -apple-system, sans-serif';
+            ctx.fillText('Tap Start Shopping and check off items.', 500, 490);
+            ctx.fillText('Use the Grid tab anytime for your classic layout.', 500, 540);
             return;
         }
 
-        const {
-            project,
-            scale,
-            bounds
-        } = createProjection(locations);
+        const { project, scale, bounds } = createProjection(locations);
 
         if (bounds) {
             ctx.fillStyle = themeColor('--map-store');
-
-            ctx.fillRect(
-                bounds.x,
-                bounds.y,
-                bounds.width,
-                bounds.height
-            );
+            ctx.fillRect(bounds.x, bounds.y, bounds.width, bounds.height);
         }
 
         let gridMeters = 10;
-
         if (scale * gridMeters < 55) gridMeters = 20;
         if (scale * gridMeters > 250) gridMeters = 5;
-
-        const spacing = scale * gridMeters;
-
-        const gridX =
-            ((500 + panX) % spacing + spacing) % spacing;
-
-        const gridY =
-            ((500 + panY) % spacing + spacing) % spacing;
+        const spacing = Math.max(5, scale * gridMeters);
+        const gx = ((500 + panX) % spacing + spacing) % spacing;
+        const gy = ((500 + panY) % spacing + spacing) % spacing;
 
         ctx.strokeStyle = themeColor('--map-grid');
         ctx.lineWidth = 1.5;
-
-        for (let x = gridX; x < 1000; x += Math.max(5, spacing)) {
-            ctx.beginPath();
-            ctx.moveTo(x, 0);
-            ctx.lineTo(x, 1000);
-            ctx.stroke();
-        }
-
-        for (let y = gridY; y < 1000; y += Math.max(5, spacing)) {
-            ctx.beginPath();
-            ctx.moveTo(0, y);
-            ctx.lineTo(1000, y);
-            ctx.stroke();
-        }
+        for (let x = gx; x < 1000; x += spacing) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 1000); ctx.stroke(); }
+        for (let y = gy; y < 1000; y += spacing) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(1000, y); ctx.stroke(); }
 
         if (bounds) {
             ctx.strokeStyle = themeColor('--map-outline');
-
             ctx.lineWidth = 5;
-
-            ctx.strokeRect(
-                bounds.x,
-                bounds.y,
-                bounds.width,
-                bounds.height
-            );
+            ctx.strokeRect(bounds.x, bounds.y, bounds.width, bounds.height);
         }
 
         ctx.font = '23px -apple-system, sans-serif';
-
         ctx.textAlign = 'left';
-
         ctx.fillStyle = themeColor('--muted');
+        ctx.fillText(bounds ? '↑ Back of store' : '↑ North', 18, 36);
+        ctx.fillText(gridMeters + 'm grid', 18, 978);
 
-        ctx.fillText(
-            bounds ? '↑ Back of store' : '↑ North',
-            18,
-            36
-        );
-
-        ctx.fillText(
-            gridMeters + 'm grid',
-            18,
-            978
-        );
-
-        const activeKeys = new Set(
-            state.items
-                .filter(item => !item.completed)
-                .map(item => normalize(item.name))
-        );
-
+        const activeKeys = new Set(state.items.filter(i => !i.completed).map(i => normalize(i.name)));
         const selected = model.get(selectedKey);
-
-        const visible = products.filter(product =>
-            mapMode === 'all' ||
-            mapMode === 'heat' ||
-            activeKeys.has(product.key) ||
-            product.key === selectedKey
+        const visible = products.filter(p =>
+            mapMode === 'all' || mapMode === 'heat' || activeKeys.has(p.key) || p.key === selectedKey
         );
 
         if (mapMode === 'heat' || selected) {
-            const heatProducts = selected
-                ? [selected]
-                : visible;
-
-            for (const product of heatProducts) {
+            for (const product of (selected ? [selected] : visible)) {
                 if (!product.location) continue;
-
-                for (const sample of product.location.samples) {
-                    const p = project(sample.location);
-
-                    const radius = clamp(
-                        scale * Math.max(
-                            6,
-                            sample.location.accuracy
-                        ),
-                        35,
-                        350
-                    );
-
-                    const strength =
-                        0.34 *
-                        recency(sample.checkedAt) *
-                        boundaryWeight(sample.location);
-
-                    drawHeat(
-                        p.x,
-                        p.y,
-                        radius,
-                        strength
-                    );
+                for (const s of product.location.samples) {
+                    const p = project(s.location);
+                    const radius = clamp(scale * Math.max(6, s.location.accuracy), 35, 350);
+                    drawHeat(p.x, p.y, radius, 0.34 * recency(s.checkedAt) * boundaryWeight(s.location));
                 }
             }
         }
 
         if (mapMode === 'routes') {
             for (const trip of storeTrips.slice(0, 15)) {
-                const points = trip.events
-                    .filter(event =>
-                        event.location &&
-                        boundaryWeight(event.location) > 0
-                    )
-                    .map(event => event.location);
-
-                drawRoute(
-                    points,
-                    project,
-                    'rgba(95,150,110,0.22)',
-                    5,
-                    false
-                );
+                const pts = (trip.events || []).filter(e => e.location && boundaryWeight(e.location) > 0).map(e => e.location);
+                drawRoute(pts, project, 'rgba(95,150,110,0.25)', 5, false);
             }
-
-            const suggested = smartRoute()
-                .filter(entry => entry.product?.location)
-                .map(entry => entry.product.location);
-
-            if (position) {
-                suggested.unshift(position);
-
-            } else if (calibration.entrance) {
-                suggested.unshift(calibration.entrance);
-            }
-
-            if (calibration.checkout) {
-                suggested.push(calibration.checkout);
-            }
-
-            drawRoute(
-                suggested,
-                project,
-                '#1976d2',
-                7,
-                true
-            );
+            const suggested = smartRoute().filter(e => e.product?.location).map(e => e.product.location);
+            if (pos) suggested.unshift(pos);
+            else if (cal.entrance) suggested.unshift(cal.entrance);
+            if (cal.checkout) suggested.push(cal.checkout);
+            drawRoute(suggested, project, '#1976d2', 7, true);
         }
 
-        for (const event of pending) {
-            const p = project(event.location);
-
+        for (const ev of pending) {
+            const p = project(ev.location);
             circle(p.x, p.y, 14, '#ffffff');
             circle(p.x, p.y, 8, '#90ad94');
         }
 
-        visible.sort((a, b) =>
-            Number(a.key === selectedKey) -
-            Number(b.key === selectedKey)
-        );
-
+        visible.sort((a, b) => Number(a.key === selectedKey) - Number(b.key === selectedKey));
         const labelPositions = [];
 
         for (const product of visible) {
             const p = project(product.location);
-
             const chosen = product.key === selectedKey;
-
             const color = chosen ? '#ed7200' : '#309444';
-
             const radius = chosen ? 19 : 12;
 
             if (mapMode !== 'heat' || chosen) {
                 circle(p.x, p.y, radius + 4, '#ffffff');
                 circle(p.x, p.y, radius, color);
             }
+            hitTargets.push({ x: p.x, y: p.y, key: product.key });
 
-            hitTargets.push({
-                x: p.x,
-                y: p.y,
-                key: product.key
-            });
-
-            const collision = labelPositions.some(
-                other =>
-                    Math.abs(other.x - p.x) < 195 &&
-                    Math.abs(other.y - p.y) < 55
-            );
-
-            if (
-                chosen ||
-                (
-                    mapMode !== 'heat' &&
-                    !collision &&
-                    p.x > -20 &&
-                    p.x < 1020 &&
-                    p.y > 30 &&
-                    p.y < 1000
-                )
-            ) {
-                const label = product.name.length > 20
-                    ? product.name.slice(0, 18) + '…'
-                    : product.name;
-
-                drawLabel(
-                    label,
-                    p.x,
-                    p.y - 25,
-                    color
-                );
-
+            const collision = labelPositions.some(o => Math.abs(o.x - p.x) < 195 && Math.abs(o.y - p.y) < 55);
+            if (chosen || (mapMode !== 'heat' && !collision && p.x > -20 && p.x < 1020 && p.y > 30 && p.y < 1000)) {
+                const label = product.name.length > 20 ? product.name.slice(0, 18) + '…' : product.name;
+                drawLabel(label, p.x, p.y - 25, color);
                 labelPositions.push(p);
             }
         }
 
-        if (calibration.entrance) {
-            const p = project(calibration.entrance);
-
+        if (cal.entrance) {
+            const p = project(cal.entrance);
             circle(p.x, p.y, 14, '#ffffff');
             circle(p.x, p.y, 9, '#607d8b');
-
-            drawLabel(
-                '🚪 Entrance',
-                p.x,
-                p.y + 43,
-                '#64849a'
-            );
+            drawLabel('🚪 Entrance', p.x, p.y + 43, '#64849a');
         }
-
-        if (calibration.checkout) {
-            const p = project(calibration.checkout);
-
+        if (cal.checkout) {
+            const p = project(cal.checkout);
             circle(p.x, p.y, 14, '#ffffff');
             circle(p.x, p.y, 9, '#9c49b8');
-
-            drawLabel(
-                '🛒 Checkout',
-                p.x,
-                p.y - 26,
-                '#ab57bd'
-            );
+            drawLabel('🛒 Checkout', p.x, p.y - 26, '#ab57bd');
         }
-
-        if (position) {
-            const p = project(position);
-
-            circle(
-                p.x,
-                p.y,
-                position.accuracy * scale,
-                'rgba(33,150,243,0.15)'
-            );
-
+        if (pos) {
+            const p = project(pos);
+            circle(p.x, p.y, pos.accuracy * scale, 'rgba(33,150,243,0.15)');
             circle(p.x, p.y, 22, '#ffffff');
             circle(p.x, p.y, 15, '#1976d2');
-
-            drawLabel(
-                'You',
-                p.x,
-                p.y - 33,
-                '#1976d2'
-            );
+            drawLabel('You', p.x, p.y - 33, '#1976d2');
         }
     }
 
     /* =======================================================
-       MAP INTERACTION
+       GPS MAP INTERACTION & SEARCH
        ======================================================= */
 
     function resetMap() {
-        zoom = 1;
-        panX = 0;
-        panY = 0;
-
-        selectedKey = null;
-
+        zoom = 1; panX = 0; panY = 0; selectedKey = null;
         $('map-search').value = '';
         $('search-results').replaceChildren();
     }
 
-    $('zoom-in').onclick = () => {
-        zoom = clamp(zoom * 1.35, 0.35, 10);
-        drawMap();
-    };
-
-    $('zoom-out').onclick = () => {
-        zoom = clamp(zoom / 1.35, 0.35, 10);
-        drawMap();
-    };
-
-    $('reset-map').onclick = () => {
-        resetMap();
-        renderMap();
-    };
+    $('zoom-in').onclick = () => { zoom = clamp(zoom * 1.35, 0.35, 10); drawMap(); };
+    $('zoom-out').onclick = () => { zoom = clamp(zoom / 1.35, 0.35, 10); drawMap(); };
+    $('reset-map').onclick = () => { resetMap(); renderMap(); };
 
     const pointers = new Map();
-
-    let dragStart = null;
-
-    let pinchDistance = null;
-
-    let moved = false;
+    let dragStart = null, pinchDistance = null, moved = false;
 
     function canvasPoint(event) {
         const rect = canvas.getBoundingClientRect();
-
         return {
             x: (event.clientX - rect.left) * 1000 / rect.width,
             y: (event.clientY - rect.top) * 1000 / rect.height
         };
     }
 
-    canvas.addEventListener('pointerdown', event => {
-        canvas.setPointerCapture(event.pointerId);
-
-        const point = canvasPoint(event);
-
-        pointers.set(event.pointerId, point);
-
+    canvas.addEventListener('pointerdown', e => {
+        canvas.setPointerCapture(e.pointerId);
+        const pt = canvasPoint(e);
+        pointers.set(e.pointerId, pt);
         if (pointers.size === 1) {
             moved = false;
-
-            dragStart = {
-                ...point,
-                panX,
-                panY
-            };
-
+            dragStart = { ...pt, panX, panY };
         } else {
-            moved = true;
-            dragStart = null;
-
+            moved = true; dragStart = null;
             const [a, b] = [...pointers.values()];
-
-            pinchDistance = Math.hypot(
-                a.x - b.x,
-                a.y - b.y
-            );
+            pinchDistance = Math.hypot(a.x - b.x, a.y - b.y);
         }
     });
 
-    canvas.addEventListener('pointermove', event => {
-        if (!pointers.has(event.pointerId)) return;
-
-        const point = canvasPoint(event);
-
-        pointers.set(event.pointerId, point);
-
+    canvas.addEventListener('pointermove', e => {
+        if (!pointers.has(e.pointerId)) return;
+        const pt = canvasPoint(e);
+        pointers.set(e.pointerId, pt);
         if (pointers.size >= 2) {
             const [a, b] = [...pointers.values()];
-
-            const nextDistance = Math.hypot(
-                a.x - b.x,
-                a.y - b.y
-            );
-
-            if (pinchDistance > 0) {
-                zoom = clamp(
-                    zoom * nextDistance / pinchDistance,
-                    0.35,
-                    10
-                );
-            }
-
-            pinchDistance = nextDistance;
+            const nextDist = Math.hypot(a.x - b.x, a.y - b.y);
+            if (pinchDistance > 0) zoom = clamp(zoom * nextDist / pinchDistance, 0.35, 10);
+            pinchDistance = nextDist;
             moved = true;
-
             drawMap();
-
         } else if (dragStart) {
-            const dx = point.x - dragStart.x;
-            const dy = point.y - dragStart.y;
-
-            if (Math.hypot(dx, dy) > 12) {
-                moved = true;
-            }
-
-            if (moved) {
-                panX = dragStart.panX + dx;
-                panY = dragStart.panY + dy;
-
-                drawMap();
-            }
+            const dx = pt.x - dragStart.x, dy = pt.y - dragStart.y;
+            if (Math.hypot(dx, dy) > 12) moved = true;
+            if (moved) { panX = dragStart.panX + dx; panY = dragStart.panY + dy; drawMap(); }
         }
     });
 
-    canvas.addEventListener('pointerup', event => {
-        const point = canvasPoint(event);
-
-        pointers.delete(event.pointerId);
-
+    canvas.addEventListener('pointerup', e => {
+        const pt = canvasPoint(e);
+        pointers.delete(e.pointerId);
         if (!moved && !pointers.size) {
             const matching = hitTargets
-                .map(target => ({
-                    ...target,
-
-                    distance: Math.hypot(
-                        target.x - point.x,
-                        target.y - point.y
-                    )
-                }))
-                .filter(target => target.distance < 45)
-                .sort((a, b) => a.distance - b.distance);
-
+                .map(t => ({ ...t, dist: Math.hypot(t.x - pt.x, t.y - pt.y) }))
+                .filter(t => t.dist < 45)
+                .sort((a, b) => a.dist - b.dist);
             if (matching.length) {
                 selectProduct(matching[0].key, false);
             } else {
@@ -3894,372 +2116,154 @@
                 renderMap();
             }
         }
-
-        dragStart = null;
-        pinchDistance = null;
+        dragStart = null; pinchDistance = null;
     });
 
-    canvas.addEventListener('pointercancel', event => {
-        pointers.delete(event.pointerId);
-
-        dragStart = null;
-        pinchDistance = null;
-        moved = true;
+    canvas.addEventListener('pointercancel', e => {
+        pointers.delete(e.pointerId);
+        dragStart = null; pinchDistance = null; moved = true;
     });
-
-    /* =======================================================
-       SEARCH AND PRODUCT DETAILS
-       ======================================================= */
 
     function selectProduct(key, reset = true) {
         const product = model.get(key);
-
         if (!product) return;
-
         selectedKey = key;
-
         $('map-search').value = product.name;
         $('search-results').replaceChildren();
-
-        if (reset) {
-            zoom = 1;
-            panX = 0;
-            panY = 0;
-        }
-
+        if (reset) { zoom = 1; panX = 0; panY = 0; }
         renderMap();
     }
 
     $('map-search').oninput = event => {
-        const query = event.target.value.trim().toLowerCase();
-
+        const q = event.target.value.trim().toLowerCase();
         const results = $('search-results');
-
         results.replaceChildren();
-
-        if (!query) {
-            selectedKey = null;
-            renderMap();
-            return;
-        }
+        if (!q) { selectedKey = null; renderMap(); return; }
 
         const matches = [...model.values()]
-            .filter(product =>
-                product.name.toLowerCase().includes(query) ||
-                product.key.includes(query)
-            )
+            .filter(p => p.name.toLowerCase().includes(q) || p.key.includes(q))
             .sort((a, b) => b.trips.size - a.trips.size)
             .slice(0, 15);
 
-        for (const product of matches) {
-            results.appendChild(
-                btn(
-                    product.name,
-                    () => selectProduct(product.key),
-                    'chip'
-                )
-            );
-        }
-
-        if (!matches.length) {
-            results.appendChild(
-                el(
-                    'div',
-                    'muted',
-                    'No matching learned products yet.'
-                )
-            );
-        }
+        matches.forEach(p => results.appendChild(btn(p.name, () => selectProduct(p.key), 'chip')));
+        if (!matches.length) results.appendChild(el('div', 'muted', 'No matching learned products yet.'));
     };
 
     function renderSelectedProduct() {
         const container = $('selected-product');
-
         container.replaceChildren();
-
         const product = model.get(selectedKey);
-
         if (!product) return;
 
         const detail = el('div', 'detail-box');
-
-        detail.appendChild(
-            el('strong', '', product.name)
-        );
-
-        detail.appendChild(
-            el(
-                'div',
-                '',
-                'Observed on ' + product.trips.size + ' trips'
-            )
+        detail.append(
+            el('strong', '', product.name),
+            el('div', '', `Observed on ${product.trips.size} trip(s)`)
         );
 
         if (product.location) {
-            const location = product.location;
-
-            detail.appendChild(
-                el(
-                    'div',
-                    '',
-                    'Location confidence: ' +
-                    location.confidence
-                )
+            const loc = product.location;
+            detail.append(
+                el('div', '', `Location confidence: ${loc.confidence}`),
+                el('div', 'muted', `${loc.count} readings · ${Math.round(loc.spread)}m spread · GPS ±${Math.round(loc.accuracy)}m`)
             );
-
-            detail.appendChild(
-                el(
-                    'div',
-                    'muted',
-                    location.count + ' usable readings · ' +
-                    Math.round(location.spread) +
-                    'm median spread · GPS ±' +
-                    Math.round(location.accuracy) + 'm typical'
-                )
-            );
-
             if (geometry?.valid) {
-                const point = geometry.local(location);
-
-                const x = point.x / geometry.width + 0.5;
-                const y = point.y / geometry.depth + 0.5;
-
-                const horizontal =
-                    x < 0.33 ? 'left' :
-                    x > 0.67 ? 'right' : 'center';
-
-                const vertical =
-                    y < 0.33 ? 'front' :
-                    y > 0.67 ? 'back' : 'middle';
-
-                detail.appendChild(
-                    el(
-                        'div',
-                        '',
-                        'Estimated area: ' +
-                        vertical + ' ' + horizontal
-                    )
-                );
+                const pt = geometry.local(loc);
+                const x = pt.x / geometry.width + 0.5, y = pt.y / geometry.depth + 0.5;
+                const h = x < 0.33 ? 'left' : x > 0.67 ? 'right' : 'center';
+                const v = y < 0.33 ? 'front' : y > 0.67 ? 'back' : 'middle';
+                detail.appendChild(el('div', '', `Estimated area: ${v} ${h}`));
             }
-
         } else {
-            detail.appendChild(
-                el(
-                    'div',
-                    'muted',
-                    'Still learning this product’s location.'
-                )
-            );
+            detail.appendChild(el('div', 'muted', 'Still learning this product’s GPS location.'));
         }
 
-        detail.appendChild(
-            el(
-                'div',
-                'muted',
-                'Last purchased: ' +
-                dateLabel(product.lastPurchased)
-            )
-        );
+        detail.appendChild(el('div', 'muted', 'Last purchased: ' + dateLabel(product.lastPurchased)));
 
         const related = relatedProducts(product).slice(0, 6);
-
         if (related.length) {
-            detail.appendChild(
-                el(
-                    'div',
-                    'subtitle',
-                    'Usually picked up near'
-                )
-            );
-
-            for (const entry of related) {
-                detail.appendChild(
-                    btn(
-                        entry.product.name,
-                        () => selectProduct(entry.product.key),
-                        'chip'
-                    )
-                );
-            }
+            detail.appendChild(el('div', 'subtitle', 'Usually picked up near'));
+            related.forEach(e => detail.appendChild(btn(e.product.name, () => selectProduct(e.product.key), 'chip')));
         }
 
-        const listed = state.items.some(item =>
-            !item.completed &&
-            normalize(item.name) === product.key
-        );
+        const listed = state.items.some(i => !i.completed && normalize(i.name) === product.key);
+        if (!listed) detail.appendChild(btn('+ Add to grocery list', () => addItem(product.name), 'btn primary full'));
 
-        if (!listed) {
-            detail.appendChild(
-                btn(
-                    '+ Add to grocery list',
-                    () => addItem(product.name),
-                    'btn primary full'
-                )
-            );
-        }
-
-        detail.appendChild(
-            btn(
-                'Clear selection',
-                () => {
-                    selectedKey = null;
-                    $('map-search').value = '';
-                    renderMap();
-                },
-                'btn secondary full'
-            )
-        );
+        detail.appendChild(btn('Clear selection', () => {
+            selectedKey = null;
+            $('map-search').value = '';
+            renderMap();
+        }, 'btn secondary full'));
 
         container.appendChild(detail);
     }
 
     function renderSuggestions() {
         const container = $('map-suggestions');
-
         container.replaceChildren();
+        if (mapMode === 'grid') return;
 
         const route = smartRoute();
-
-        const nearby = route.filter(
-            entry => entry.nearbyDistance <= SETTINGS.nearbyMeters
-        );
-
+        const nearby = route.filter(e => e.nearbyDistance <= SETTINGS.nearbyMeters);
         const lastEvent = session?.events.at(-1);
+        const lastProduct = lastEvent ? model.get(lastEvent.key) : null;
+        const shown = new Set(nearby.map(e => e.item.id));
 
-        const lastProduct = lastEvent
-            ? model.get(lastEvent.key)
-            : null;
-
-        const shown = new Set(
-            nearby.map(entry => entry.item.id)
-        );
-
-        const associated = route.filter(entry =>
-            !shown.has(entry.item.id) &&
-            lastProduct?.associations.has(
-                normalize(entry.item.name)
-            )
+        const associated = route.filter(e =>
+            !shown.has(e.item.id) && lastProduct?.associations.has(normalize(e.item.name))
         ).slice(0, 5);
+        associated.forEach(e => shown.add(e.item.id));
 
-        for (const entry of associated) {
-            shown.add(entry.item.id);
-        }
+        const next = route.filter(e => !shown.has(e.item.id)).slice(0, 5);
 
-        const next = route.filter(
-            entry => !shown.has(entry.item.id)
-        ).slice(0, 5);
-
-        function section(title, entries, description) {
+        function section(title, entries, describe) {
             if (!entries.length) return;
-
             const panel = el('div', 'panel');
-
             panel.appendChild(el('div', 'subtitle', title));
-
-            for (const entry of entries) {
-                panel.appendChild(
-                    productRow(entry.item, {
-                        note: description(entry),
-                        edit: false,
-                        find: true
-                    })
-                );
-            }
-
+            entries.forEach(e => panel.appendChild(productRow(e.item, { note: describe(e), edit: false, find: true })));
             container.appendChild(panel);
         }
 
-        section(
-            '📍 Possibly nearby',
-            nearby,
-            entry =>
-                'Estimated ~' +
-                Math.round(entry.nearbyDistance) +
-                'm away · ' +
-                entry.product.location.confidence +
-                ' confidence'
-        );
+        section('📍 Possibly nearby', nearby, e => `~${Math.round(e.nearbyDistance)}m away · ${e.product.location.confidence} confidence`);
+        section('Often picked up together', associated, () => 'Historically near ' + lastEvent.name);
+        section('Up next', next, e => (e.product ? 'Based on your shopping history' : 'Still learning this item'));
 
-        section(
-            'Often picked up together',
-            associated,
-            () => 'Historically near ' + lastEvent.name
-        );
-
-        section(
-            'Up next',
-            next,
-            entry => entry.product
-                ? 'Based on your shopping history'
-                : 'Still learning this item'
-        );
-
-        const unlearned = route.filter(
-            entry => !entry.product?.location
-        );
-
+        const unlearned = route.filter(e => !e.product?.location);
         if (unlearned.length) {
             const panel = el('div', 'panel');
-
             panel.append(
-                el(
-                    'div',
-                    'subtitle',
-                    'Still learning · ' + unlearned.length
-                ),
-
-                el(
-                    'div',
-                    'muted',
-                    'Check these products off while shopping ' +
-                    'to teach Grocery Gang their locations.'
-                )
+                el('div', 'subtitle', `Still learning · ${unlearned.length}`),
+                el('div', 'muted', 'Check these off while shopping to teach Grocery Gang their locations.')
             );
-
-            for (const entry of unlearned) {
-                panel.appendChild(
-                    el('span', 'chip', entry.item.name)
-                );
-            }
-
+            unlearned.forEach(e => panel.appendChild(el('span', 'chip', e.item.name)));
             container.appendChild(panel);
         }
     }
 
     function renderMap() {
-        document.querySelectorAll('[data-map-mode]')
-            .forEach(button => {
-                button.classList.toggle(
-                    'active',
-                    button.dataset.mapMode === mapMode
-                );
-            });
+        document.querySelectorAll('[data-map-mode]').forEach(b => {
+            b.classList.toggle('active', b.dataset.mapMode === mapMode);
+        });
+
+        const isGrid = mapMode === 'grid';
+        $('grid-map-wrap').classList.toggle('hidden', !isGrid);
+        $('gps-map-wrap').classList.toggle('hidden', isGrid);
+
+        if (isGrid) {
+            renderGridMap();
+            $('map-suggestions').replaceChildren();
+            return;
+        }
 
         const descriptions = {
-            list:
-                'Estimated locations of items remaining on your list.',
-
-            all:
-                'All products with learned locations. ' +
-                'Tap a point for details.',
-
-            heat:
-                'Historical checkoff density. Search for an ' +
-                'individual product to isolate its observations.',
-
-            routes:
-                'Faint lines show historical checkoff sequences. ' +
-                'The dashed line suggests your remaining order. ' +
-                'Lines are not verified walkable paths.'
+            list: 'Estimated locations of items remaining on your list.',
+            all: 'All products with learned GPS locations. Tap a dot for details.',
+            heat: 'Historical checkoff density. Search for a product to isolate it.',
+            routes: 'Faint lines show past checkoff order. The dashed line suggests your remaining route.'
         };
+        $('map-description').textContent = descriptions[mapMode] || '';
 
-        $('map-description').textContent =
-            descriptions[mapMode];
-
-        const located = [...model.values()].filter(
-            product => product.location
-        ).length;
-
+        const located = [...model.values()].filter(p => p.location).length;
         $('learning-stats').replaceChildren(
             stat(storeTrips.length, 'Learned trips'),
             stat(model.size, 'Products'),
@@ -4268,7 +2272,6 @@
 
         renderSelectedProduct();
         renderCalibration();
-
         if (currentView === 'map') {
             drawMap();
             renderSuggestions();
@@ -4276,611 +2279,277 @@
     }
 
     /* =======================================================
-       HISTORY AND LEARNING DATA
+       HISTORY & BACKUPS
        ======================================================= */
 
     function renderHistory() {
-        const total = state.trips.reduce(
-            (sum, trip) => sum + trip.items.length,
-            0
-        );
-
-        const average = state.trips.length
-            ? (total / state.trips.length).toFixed(1)
-            : '0';
+        const total = state.trips.reduce((s, t) => s + (t.items?.length || 0), 0);
+        const avg = state.trips.length ? (total / state.trips.length).toFixed(1) : '0';
 
         $('history-stats').replaceChildren(
             stat(state.trips.length, 'Total trips'),
             stat(total, 'Items purchased'),
-            stat(average, 'Items per trip')
+            stat(avg, 'Items per trip')
         );
 
         const container = $('history-content');
-
         container.replaceChildren();
 
         if (!state.trips.length) {
-            container.appendChild(
-                el(
-                    'div',
-                    'empty-state',
-                    'Complete a grocery trip to start tracking history.'
-                )
-            );
+            container.appendChild(el('div', 'empty-state', 'Complete a grocery trip to start tracking history.'));
         }
 
         const groups = new Map();
-
-        const history = [...state.trips].sort(
-            (a, b) => new Date(b.date) - new Date(a.date)
-        );
-
+        const history = [...state.trips].sort((a, b) => new Date(b.date) - new Date(a.date));
         for (const trip of history) {
             const date = dateLabel(trip.date);
-
-            if (!groups.has(date)) {
-                groups.set(date, []);
-            }
-
+            if (!groups.has(date)) groups.set(date, []);
             groups.get(date).push(trip);
         }
 
         for (const [date, trips] of groups) {
             const group = el('div', 'history-group');
-
-            group.appendChild(
-                el(
-                    'h3',
-                    'history-date',
-                    date + ' · ' + trips.length +
-                    ' trip' + (trips.length === 1 ? '' : 's')
-                )
-            );
+            group.appendChild(el('h3', 'history-date', `${date} · ${trips.length} trip${trips.length === 1 ? '' : 's'}`));
 
             for (const trip of trips) {
                 const card = el('details', 'trip-card');
+                const storeName = trip.storeName ? ` · ${trip.storeName}` : '';
+                const itemsList = Array.isArray(trip.items) ? [...trip.items] : [];
+                card.appendChild(el('summary', '', `${timeLabel(trip.date)}${storeName} · ${itemsList.length} items`));
 
-                const storeName = trip.storeName
-                    ? ' · ' + trip.storeName
-                    : '';
-
-                card.appendChild(
-                    el(
-                        'summary',
-                        '',
-                        timeLabel(trip.date) +
-                        storeName +
-                        ' · ' + trip.items.length + ' items'
-                    )
-                );
-
-                const entries = [...trip.items];
-
-                if (entries.every(item => item.checkedAt)) {
-                    entries.sort(
-                        (a, b) => a.checkedAt - b.checkedAt
-                    );
+                if (itemsList.length && itemsList.every(i => i.checkedAt)) {
+                    itemsList.sort((a, b) => a.checkedAt - b.checkedAt);
                 }
-
-                for (const item of entries) {
+                for (const item of itemsList) {
                     const row = el('div', 'trip-item');
-
-                    row.append(
-                        el('span', '', item.name),
-
-                        el(
-                            'span',
-                            'trip-category',
-                            item.section || 'Other'
-                        )
-                    );
-
+                    row.append(el('span', '', item.name), el('span', 'trip-category', item.section || 'Other'));
                     card.appendChild(row);
                 }
-
                 group.appendChild(card);
             }
-
             container.appendChild(group);
         }
 
-        const observations = learnedTrips.reduce(
-            (sum, trip) => sum + trip.events.length,
-            0
-        );
-
+        const obs = learnedTrips.reduce((s, t) => s + (t.events?.length || 0), 0);
         $('learning-data-summary').textContent =
-            learnedTrips.length + ' learning trips · ' +
-            observations + ' checkoff observations · ' +
-            stores.length + ' stores. ' +
-            (
-                LEARNING_CLOUD
-                    ? 'Shared Firebase learning enabled.'
-                    : 'Learning data is stored on this device.'
-            );
+            `${learnedTrips.length} learning trips · ${obs} checkoff observations · ${stores.length} store(s). ` +
+            (LEARNING_CLOUD ? 'Shared Firebase learning enabled.' : 'Learning data is stored locally on this device.');
 
-        $('upload-learning').classList.toggle(
-            'hidden',
-            !LEARNING_CLOUD
-        );
+        $('upload-learning').classList.toggle('hidden', !LEARNING_CLOUD);
 
         const learningHistory = $('learning-history');
-
         learningHistory.replaceChildren();
-
-        const ordered = [...learnedTrips].sort(
-            (a, b) => b.finishedAt - a.finishedAt
-        );
-
-        for (const trip of ordered) {
+        [...learnedTrips].sort((a, b) => b.finishedAt - a.finishedAt).forEach(trip => {
             const wrapper = el('div', 'learning-trip');
-
             const row = el('div', 'row');
-
-            const name = stores.find(
-                store => store.id === trip.storeId
-            )?.name || 'Store';
-
-            row.appendChild(
-                el(
-                    'span',
-                    '',
-                    name + ' · ' +
-                    dateLabel(trip.finishedAt) +
-                    ' · ' + trip.events.length + ' items'
-                )
+            const name = stores.find(s => s.id === trip.storeId)?.name || 'Store';
+            row.append(
+                el('span', '', `${name} · ${dateLabel(trip.finishedAt)} · ${trip.events?.length || 0} items`),
+                btn('Remove', () => removeLearningTrip(trip.id), 'small-button')
             );
-
-            row.appendChild(
-                btn(
-                    'Remove',
-                    () => removeLearningTrip(trip.id),
-                    'small-button'
-                )
-            );
-
             wrapper.appendChild(row);
-
             learningHistory.appendChild(wrapper);
-        }
+        });
     }
 
     async function removeLearningTrip(id) {
-        if (!confirm(
-            'Remove this trip from the learning model? ' +
-            'The ordinary grocery purchase history will be kept.'
-        )) return;
-
-        if (LEARNING_CLOUD) {
-            try {
-                await learningCollection.doc(id).set({
-                    deleted: true,
-                    deletedAt: Date.now()
-                });
-
-            } catch (error) {
-                console.error(error);
-
-                toast('Could not remove shared learning data.');
-                return;
-            }
+        if (!confirm('Remove this trip from the learning model? Your regular trip history stays intact.')) return;
+        if (LEARNING_CLOUD && firebaseReady && learningCollection) {
+            learningCollection.doc(id).set({ deleted: true, deletedAt: Date.now() }).catch(() => {});
         }
-
-        learnedTrips = learnedTrips.filter(
-            trip => trip.id !== id
-        );
-
+        learnedTrips = learnedTrips.filter(t => t.id !== id);
         saveLearning();
-
         rebuildLearning();
-
         toast('Learning trip removed.');
     }
 
-    $('export-learning').onclick = () => {
-        if (!confirm(
-            'This backup contains store coordinates and ' +
-            'historical shopping locations. Export it to a ' +
-            'private location?'
-        )) return;
-
-        const data = {
-            version: 2,
-            exportedAt: new Date().toISOString(),
-            stores,
-            learnedTrips
-        };
-
-        const blob = new Blob(
-            [JSON.stringify(data, null, 2)],
-            { type: 'application/json' }
-        );
-
+    function downloadJson(filename, payload) {
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
-
         const link = el('a');
-
         link.href = url;
-
-        link.download =
-            'grocery-gang-learning-' +
-            new Date().toISOString().slice(0, 10) +
-            '.json';
-
+        link.download = filename;
         document.body.appendChild(link);
-
         link.click();
         link.remove();
-
         setTimeout(() => URL.revokeObjectURL(url), 30000);
+    }
+
+    $('export-full-backup').onclick = () => {
+        downloadJson(
+            `grocery-gang-FULL-backup-${new Date().toISOString().slice(0, 10)}.json`,
+            {
+                version: 2,
+                exportedAt: new Date().toISOString(),
+                source: `${CONFIG.collection}/${CONFIG.document}`,
+                listData: state,
+                learningData: { stores, learnedTrips }
+            }
+        );
+        toast('Full backup downloaded!');
+    };
+
+    $('export-learning').onclick = () => {
+        if (!confirm('This file contains store coordinates and shopping locations. Export now?')) return;
+        downloadJson(
+            `grocery-gang-learning-${new Date().toISOString().slice(0, 10)}.json`,
+            { version: 2, exportedAt: new Date().toISOString(), stores, learnedTrips }
+        );
     };
 
     /* =======================================================
-       APPLICATION RENDERING AND NAVIGATION
+       STATUS, RENDERING & NAVIGATION
        ======================================================= */
 
     function renderShoppingStatus() {
         const status = $('shopping-status');
         const toggle = $('shopping-toggle');
-
         status.className = 'shopping-status';
 
         let message = '';
-
         if (session?.active) {
             toggle.textContent = 'Ⅱ Pause Shopping';
             toggle.className = 'btn warning full';
-
-            const position = usablePosition();
-
-            if (position) {
-                message =
-                    '🟢 Learning · GPS ±' +
-                    Math.round(position.accuracy) + 'm';
-
+            const pos = usablePosition();
+            if (pos) {
+                message = `🟢 Learning · GPS ±${Math.round(pos.accuracy)}m`;
                 status.classList.add('good');
-
             } else if (latestPosition) {
-                message =
-                    '🟠 Learning sequence · GPS weak or stale';
-
+                message = `🟠 Learning order · GPS weak (±${Math.round(latestPosition.accuracy)}m)`;
                 status.classList.add('caution');
-
             } else {
-                message =
-                    '🟢 Learning · ' +
-                    (gpsMessage || 'Waiting for GPS…');
+                message = '🟢 Learning · ' + (gpsMessage || 'Waiting for GPS…');
             }
-
-            message +=
-                ' · ' + session.events.length + ' recorded';
-
+            message += ` · ${session.events.length} recorded`;
         } else if (session) {
             toggle.textContent = '▶ Resume Shopping';
             toggle.className = 'btn primary full';
-
-            message =
-                'Paused · ' +
-                session.events.length +
-                ' observations saved';
-
+            message = `Paused · ${session.events.length} observations saved`;
         } else {
             toggle.textContent = '🛒 Start Shopping';
             toggle.className = 'btn primary full';
-
-            message =
-                storeTrips.length + ' learned trips · ' +
-                model.size + ' familiar products';
+            message = `${storeTrips.length} learned trips · ${model.size} familiar products`;
         }
 
-        if (LEARNING_CLOUD) {
-            message +=
-                ' · ' + (learningSyncMessage || 'Shared learning');
-
-        } else {
-            message += ' · Local learning';
-        }
-
+        message += LEARNING_CLOUD ? ` · ${learningSyncMessage || 'Shared learning'}` : ' · Local learning';
         status.textContent = message;
 
         $('store-select').disabled = Boolean(session);
         $('add-store').disabled = Boolean(session);
-
-        $('session-options').classList.toggle(
-            'hidden',
-            !session || session.active
-        );
-
+        $('session-options').classList.toggle('hidden', !session || session.active);
         $('complete-trip-btn').classList.toggle(
             'hidden',
-            currentView === 'history' ||
-            !state.items.some(item => item.completed)
+            currentView === 'history' || !state.items.some(i => i.completed)
         );
     }
 
     function renderAll() {
         renderShoppingStatus();
-
-        document.querySelectorAll('[data-list-mode]')
-            .forEach(button => {
-                button.classList.toggle(
-                    'active',
-                    button.dataset.listMode === listMode
-                );
-            });
-
-        if (currentView === 'list') {
-            renderList();
-        }
-
-        if (currentView === 'history') {
-            renderHistory();
-        }
-
-        renderMap();
+        document.querySelectorAll('[data-list-mode]').forEach(b => {
+            b.classList.toggle('active', b.dataset.listMode === listMode);
+        });
+        if (currentView === 'list') renderList();
+        if (currentView === 'history') renderHistory();
+        if (currentView === 'map') renderMap();
     }
 
     function switchView(view) {
         currentView = view;
-
         $('view-select').value = view;
-
-        document.querySelectorAll('[data-view]')
-            .forEach(button => {
-                button.classList.toggle(
-                    'active',
-                    button.dataset.view === view
-                );
-            });
-
-        for (const name of ['list', 'map', 'history']) {
-            $(name + '-view').classList.toggle(
-                'hidden',
-                name !== view
-            );
-        }
-
-        $('shopping-panel').classList.toggle(
-            'hidden',
-            view === 'history'
-        );
-
-        $('input-panel').classList.toggle(
-            'hidden',
-            view === 'history'
-        );
-
-        $('list-modes').classList.toggle(
-            'hidden',
-            view !== 'list'
-        );
-
+        document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+        for (const name of ['list', 'map', 'history']) $(name + '-view').classList.toggle('hidden', name !== view);
+        $('shopping-panel').classList.toggle('hidden', view === 'history');
+        $('input-panel').classList.toggle('hidden', view === 'history');
+        $('list-modes').classList.toggle('hidden', view !== 'list');
+        if (view !== 'map') closeGridOverlay();
         renderAll();
     }
 
-    document.querySelectorAll('[data-view]')
-        .forEach(button => {
-            button.onclick = () => switchView(button.dataset.view);
-        });
+    document.querySelectorAll('[data-view]').forEach(b => { b.onclick = () => switchView(b.dataset.view); });
+    $('view-select').onchange = e => switchView(e.target.value);
 
-    $('view-select').onchange = event => {
-        switchView(event.target.value);
-    };
+    document.querySelectorAll('[data-list-mode]').forEach(b => {
+        b.onclick = () => {
+            listMode = b.dataset.listMode;
+            save(PREFIX + 'listMode', listMode);
+            renderAll();
+        };
+    });
 
-    document.querySelectorAll('[data-list-mode]')
-        .forEach(button => {
-            button.onclick = () => {
-                listMode = button.dataset.listMode;
-
-                save(PREFIX + 'listMode', listMode);
-
-                renderAll();
-            };
-        });
-
-    document.querySelectorAll('[data-map-mode]')
-        .forEach(button => {
-            button.onclick = () => {
-                mapMode = button.dataset.mapMode;
-                renderMap();
-            };
-        });
+    document.querySelectorAll('[data-map-mode]').forEach(b => {
+        b.onclick = () => {
+            mapMode = b.dataset.mapMode;
+            save(PREFIX + 'mapMode', mapMode);
+            if (mapMode !== 'grid') closeGridOverlay();
+            renderMap();
+        };
+    });
 
     $('dark-mode-toggle').onclick = () => {
-        const enabled = document.documentElement.classList.toggle(
-            'dark-theme'
-        );
-
+        const enabled = document.documentElement.classList.toggle('dark-theme');
         localStorage.setItem('darkMode', String(enabled));
-
-        renderMap();
+        if (currentView === 'map') renderMap();
     };
-
-    if (localStorage.getItem('darkMode') === 'true') {
-        document.documentElement.classList.add('dark-theme');
-    }
+    if (localStorage.getItem('darkMode') === 'true') document.documentElement.classList.add('dark-theme');
 
     /* =======================================================
-       ORIGINAL GROCERY GANG MASCOTS
+       ORIGINAL v1 MASCOTS
        ======================================================= */
 
-    function drawTortellini(context) {
+    function drawTortellini(c) {
         const S = 3;
-
-        const set = (x, y, color) => {
-            context.fillStyle = color;
-            context.fillRect(x * S, y * S, S, S);
-        };
-
-        const gold = '#e5a520';
-        const dark = '#c48a0e';
-        const eye = '#333';
-        const white = '#fff';
-
+        const set = (x, y, col) => { c.fillStyle = col; c.fillRect(x * S, y * S, S, S); };
+        const g = '#e5a520', d = '#c48a0e', e = '#333', w = '#fff';
         for (let y = 0; y < 30; y++) {
             for (let x = 0; x < 30; x++) {
-                const d = (x - 15) ** 2 + (y - 13) ** 2;
-
-                if (d < 130 && d > 20) {
-                    set(
-                        x,
-                        y,
-                        (x + y) % 4 === 0 ? dark : gold
-                    );
-                }
+                const dist = (x - 15) ** 2 + (y - 13) ** 2;
+                if (dist < 130 && dist > 20) set(x, y, (x + y) % 4 === 0 ? d : g);
             }
         }
-
-        set(11, 10, eye);
-        set(12, 10, eye);
-        set(11, 11, eye);
-
-        set(18, 10, eye);
-        set(19, 10, eye);
-        set(19, 11, eye);
-
-        set(11, 9, white);
-        set(18, 9, white);
-
-        set(13, 17, eye);
-        set(14, 18, eye);
-        set(15, 18, eye);
-        set(16, 17, eye);
-
-        for (let i = 0; i < 7; i++) {
-            set(i + 1, 27 - i, white);
-            set(i + 23, 27 - i, white);
-        }
-
-        for (let i = 0; i < 6; i++) {
-            set(i + 2, 27 - i, white);
-        }
-
-        for (let i = 0; i < 5; i++) {
-            set(i + 24, 27 - i, white);
-        }
-
-        set(0, 27, white);
-        set(1, 26, white);
+        set(11, 10, e); set(12, 10, e); set(11, 11, e);
+        set(18, 10, e); set(19, 10, e); set(19, 11, e);
+        set(11, 9, w); set(18, 9, w);
+        set(13, 17, e); set(14, 18, e); set(15, 18, e); set(16, 17, e);
+        for (let i = 0; i < 7; i++) set(i + 1, 27 - i, w);
+        for (let i = 0; i < 6; i++) set(i + 2, 27 - i, w);
+        set(0, 27, w); set(1, 26, w);
+        for (let i = 0; i < 6; i++) set(i + 23, 27 - i, w);
+        for (let i = 0; i < 5; i++) set(i + 24, 27 - i, w);
     }
 
-    function drawIceCream(context) {
+    function drawIceCream(c) {
         const S = 3;
-
-        const set = (x, y, color) => {
-            context.fillStyle = color;
-            context.fillRect(x * S, y * S, S, S);
-        };
-
-        const pink = '#f0a0c0';
-        const darkPink = '#d080a0';
-
-        const brown = '#b07a4a';
-        const darkBrown = '#8a5e30';
-
-        const eye = '#333';
-        const white = '#fff';
-        const red = '#e03030';
-
+        const set = (x, y, col) => { c.fillStyle = col; c.fillRect(x * S, y * S, S, S); };
+        const p = '#f0a0c0', dp = '#d080a0', br = '#b07a4a', dbr = '#8a5e30', e = '#333', w = '#fff', r = '#e03030';
         for (let y = 0; y < 30; y++) {
             for (let x = 0; x < 30; x++) {
-                if ((x - 15) ** 2 + (y - 9) ** 2 < 100) {
-                    set(
-                        x,
-                        y,
-                        (x + y) % 3 === 0
-                            ? darkPink
-                            : pink
-                    );
-                }
-
-                if (
-                    x > 8 &&
-                    x < 22 &&
-                    y > 17 &&
-                    y < 28 &&
-                    (x - 15) * 2.5 + 26 > y &&
-                    -(x - 15) * 2.5 + 26 > y
-                ) {
-                    set(
-                        x,
-                        y,
-                        (x + y) % 2
-                            ? brown
-                            : darkBrown
-                    );
+                if ((x - 15) ** 2 + (y - 9) ** 2 < 100) set(x, y, (x + y) % 3 === 0 ? dp : p);
+                if (x > 8 && x < 22 && y > 17 && y < 28 && (x - 15) * 2.5 + 26 > y && -(x - 15) * 2.5 + 26 > y) {
+                    set(x, y, (x + y) % 2 === 0 ? dbr : br);
                 }
             }
         }
-
-        set(11, 7, eye);
-        set(12, 7, eye);
-        set(11, 8, eye);
-
-        set(18, 7, eye);
-        set(19, 7, eye);
-        set(19, 8, eye);
-
-        set(11, 6, white);
-        set(18, 6, white);
-
-        set(13, 13, red);
-        set(14, 12, red);
-        set(15, 12, red);
-        set(16, 13, red);
-
-        set(13, 14, red);
-        set(14, 14, red);
-        set(15, 14, red);
-        set(16, 14, red);
-
-        set(14, 11, red);
-        set(15, 11, red);
-        set(13, 10, white);
-        set(14, 10, white);
-        set(15, 10, white);
-        set(16, 10, white);
-
-        for (let i = 0; i < 7; i++) {
-            set(i + 23, i + 2, white);
-        }
-
-        for (let i = 0; i < 6; i++) {
-            set(i + 24, i + 3, white);
-        }
-
-        set(29, 2, white);
-        set(28, 3, white);
+        set(11, 7, e); set(12, 7, e); set(11, 8, e);
+        set(18, 7, e); set(19, 7, e); set(19, 8, e);
+        set(11, 6, w); set(18, 6, w);
+        set(13, 13, r); set(14, 12, r); set(15, 12, r); set(16, 13, r);
+        set(13, 14, r); set(14, 14, r); set(15, 14, r); set(16, 14, r);
+        set(14, 11, r); set(15, 11, r);
+        set(13, 10, w); set(14, 10, w); set(15, 10, w); set(16, 10, w);
+        for (let i = 0; i < 7; i++) set(i + 23, i + 2, w);
+        for (let i = 0; i < 6; i++) set(i + 23, i + 3, w);
+        set(29, 2, w); set(28, 3, w);
     }
 
     /* =======================================================
        STARTUP
        ======================================================= */
 
-    drawTortellini(
-        $('tortellini').getContext('2d')
-    );
-
-    drawIceCream(
-        $('ice-cream').getContext('2d')
-    );
-
+    drawTortellini($('tortellini').getContext('2d'));
+    drawIceCream($('ice-cream').getContext('2d'));
     refreshStoreSelector();
-
     buildModel();
-
     switchView('list');
-
     initializeFirebase();
-
-    if (
-        CONFIG.firebaseLearningSync &&
-        !CONFIG.requireAuthentication
-    ) {
-        console.warn(
-            'Shared learning requires authentication. ' +
-            'Using local learning instead.'
-        );
-    }
-
+    if (session?.active) startGPS();
 })();
