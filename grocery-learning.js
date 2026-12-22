@@ -394,7 +394,8 @@
     if (!stores.some(s => s.id === storeId)) storeId = stores[0].id;
 
     let listMode = read(PREFIX + 'listMode', 'categories');
-    let mapMode = read(PREFIX + 'mapMode', 'grid');
+    const savedMapMode = read(PREFIX + 'mapMode', 'list');
+    let mapMode = ['list', 'all', 'heat', 'routes'].includes(savedMapMode) ? savedMapMode : 'list';
     let currentView = 'list';
     let collapsed = new Set(read('collapsedCategories', []));
     let openOverlayZoneId = null;
@@ -1712,108 +1713,6 @@
     }
 
     /* =======================================================
-       CLASSIC v1 8x4 STORE GRID MAP
-       ======================================================= */
-
-    function renderGridMap() {
-        const wrap = $('grid-map-wrap');
-        wrap.replaceChildren();
-
-        const scrollWrap = el('div', 'map-scroll');
-        const grid = el('div', 'store-grid-map');
-
-        const zoneAt = {};
-        CATEGORIES.forEach(z => z.cols.forEach(c => z.rows.forEach(r => { zoneAt[`${c}-${r}`] = z; })));
-
-        const itemsByZone = {};
-        for (const item of state.items) {
-            const cat = categoryFor(item.name);
-            if (!itemsByZone[cat.id]) itemsByZone[cat.id] = [];
-            itemsByZone[cat.id].push(item);
-        }
-
-        for (let r = 1; r <= 4; r++) {
-            for (let ci = 0; ci < 8; ci++) {
-                const col = String.fromCharCode(65 + ci);
-                const zone = zoneAt[`${col}-${r}`];
-                const cell = el('div', 'map-cell');
-
-                if (zone) {
-                    const isFirst = col === zone.cols[0] && r === zone.rows[0];
-                    cell.classList.add('map-cell-zone');
-                    cell.style.background = zone.color + '2e';
-                    cell.style.borderColor = zone.color;
-
-                    if (isFirst) {
-                        const label = el('div', 'map-cell-label', zone.label);
-                        label.style.color = zone.color;
-                        cell.appendChild(label);
-                    }
-
-                    (itemsByZone[zone.id] || []).filter(i => !i.completed).forEach(item => {
-                        cell.appendChild(el('div', 'map-item-dot', '• ' + item.name));
-                    });
-
-                    cell.onclick = () => showGridZoneOverlay(zone.id);
-                } else {
-                    cell.classList.add('map-cell-empty');
-                }
-                grid.appendChild(cell);
-            }
-        }
-
-        scrollWrap.appendChild(grid);
-        wrap.appendChild(scrollWrap);
-
-        const unplaced = (itemsByZone.other || []).filter(i => !i.completed);
-        if (unplaced.length) {
-            const box = el('div', 'map-unplaced');
-            box.appendChild(el('div', 'map-unplaced-title', 'Unplaced Items (Other) — Tap to assign a section'));
-            const chips = el('div', 'chips');
-            unplaced.forEach(item => chips.appendChild(btn(item.name, () => showCategoryPicker(item), 'chip')));
-            box.appendChild(chips);
-            wrap.appendChild(box);
-        }
-
-        if (openOverlayZoneId) showGridZoneOverlay(openOverlayZoneId);
-    }
-
-    function showGridZoneOverlay(zoneId) {
-        const zone = CATEGORIES.find(z => z.id === zoneId);
-        if (!zone) return;
-        openOverlayZoneId = zoneId;
-
-        const overlay = $('map-overlay');
-        const card = $('map-overlay-card');
-        card.replaceChildren();
-
-        const header = el('div', 'map-overlay-header');
-        const title = el('div', 'map-overlay-title', zone.label);
-        title.style.color = zone.color;
-        const closeBtn = btn('✕', closeGridOverlay, 'icon-button');
-        header.append(title, closeBtn);
-        card.appendChild(header);
-
-        const zoneItems = state.items.filter(i => categoryFor(i.name).id === zone.id);
-        if (!zoneItems.length) {
-            card.appendChild(el('div', 'empty-state', 'No items in this section yet.'));
-        } else {
-            zoneItems.forEach(item => card.appendChild(productRow(item)));
-        }
-
-        overlay.classList.add('open');
-    }
-
-    function closeGridOverlay() {
-        openOverlayZoneId = null;
-        $('map-overlay').classList.remove('open');
-    }
-
-    $('map-overlay').addEventListener('click', e => {
-        if (e.target === $('map-overlay')) closeGridOverlay();
-    });
-
-    /* =======================================================
        GPS CANVAS MAP PROJECTION & RENDERING
        ======================================================= */
 
@@ -1929,7 +1828,7 @@
             ctx.fillStyle = themeColor('--muted');
             ctx.font = '27px -apple-system, sans-serif';
             ctx.fillText('Tap Start Shopping and check off items.', 500, 490);
-            ctx.fillText('Use the Grid tab anytime for your classic layout.', 500, 540);
+            ctx.fillText('Grocery Gang will learn their locations as you shop.', 500, 540);
             return;
         }
 
@@ -2245,16 +2144,6 @@
             b.classList.toggle('active', b.dataset.mapMode === mapMode);
         });
 
-        const isGrid = mapMode === 'grid';
-        $('grid-map-wrap').classList.toggle('hidden', !isGrid);
-        $('gps-map-wrap').classList.toggle('hidden', isGrid);
-
-        if (isGrid) {
-            renderGridMap();
-            $('map-suggestions').replaceChildren();
-            return;
-        }
-
         const descriptions = {
             list: 'Estimated locations of items remaining on your list.',
             all: 'All products with learned GPS locations. Tap a dot for details.',
@@ -2461,7 +2350,6 @@
         $('shopping-panel').classList.toggle('hidden', view === 'history');
         $('input-panel').classList.toggle('hidden', view === 'history');
         $('list-modes').classList.toggle('hidden', view !== 'list');
-        if (view !== 'map') closeGridOverlay();
         renderAll();
     }
 
@@ -2480,7 +2368,6 @@
         b.onclick = () => {
             mapMode = b.dataset.mapMode;
             save(PREFIX + 'mapMode', mapMode);
-            if (mapMode !== 'grid') closeGridOverlay();
             renderMap();
         };
     });
