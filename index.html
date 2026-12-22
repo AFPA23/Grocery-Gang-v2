@@ -76,18 +76,14 @@
         <section id="map-view" class="hidden">
             <div class="panel">
                 <div class="segment map-mode-bar" id="map-modes">
-                    <button type="button" data-map-mode="grid">Grid</button>
                     <button type="button" data-map-mode="list">My List</button>
                     <button type="button" data-map-mode="all">All</button>
                     <button type="button" data-map-mode="heat">Heatmap</button>
                     <button type="button" data-map-mode="routes">Routes</button>
                 </div>
 
-                <!-- Classic v1 8x4 Store Grid -->
-                <div id="grid-map-wrap"></div>
-
                 <!-- v2 Self-Learning GPS Map -->
-                <div id="gps-map-wrap" class="hidden">
+                <div id="gps-map-wrap">
                     <div class="row gps-search-row">
                         <input id="map-search" type="search" class="text-input" placeholder="🔍 Find a learned item…" autocomplete="off">
                     </div>
@@ -198,10 +194,6 @@
         </div>
         <div id="category-options"></div>
     </dialog>
-
-    <div id="map-overlay" class="map-overlay">
-        <div class="map-overlay-card" id="map-overlay-card"></div>
-    </div>
 
     <div id="toast" class="toast" role="status"></div>
 
